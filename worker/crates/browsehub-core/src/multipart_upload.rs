@@ -1,0 +1,401 @@
+use crate::protocol::{HEADER_PROTOCOL, PROTOCOL_VERSION, user_agent};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use reqwest::{Client, StatusCode, Url};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{future::Future, path::Path, time::Duration};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
+};
+
+const PART_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
+const CONCURRENT_PARTS: usize = 6;
+type UploadError = (Option<u16>, String);
+
+pub struct Upload<'a> {
+    pub endpoint: &'a str,
+    pub authorization: &'a str,
+    pub path: &'a Path,
+    pub profile: &'a str,
+    pub lease_attempt: u64,
+    pub bytes: u64,
+    pub sha256: &'a str,
+    pub mode: &'a str,
+    pub filename: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    session_id: String,
+    parts: Vec<Part>,
+}
+
+#[derive(Deserialize)]
+struct Part {
+    number: usize,
+    bytes: usize,
+    url: String,
+    headers: PartHeaders,
+}
+
+#[derive(Deserialize)]
+struct PartHeaders {
+    #[serde(rename = "content-length")]
+    content_length: String,
+    #[serde(rename = "x-amz-checksum-sha256")]
+    checksum: String,
+    #[serde(rename = "x-amz-content-sha256")]
+    payload: String,
+}
+
+impl Upload<'_> {
+    /// `Ok(None)` allows streaming HTTP upload fallback when multipart is disabled or oversized.
+    pub async fn send(&self, client: &Client) -> Result<Option<Value>, UploadError> {
+        if self.bytes > MAX_BYTES {
+            return Ok(None);
+        }
+        if self.bytes == 0 {
+            return Err((Some(413), "multipart_invalid_size".to_string()));
+        }
+        let checksums = self.checksums().await?;
+        let (status, body) = post(
+            client,
+            &format!("{}/start", self.endpoint),
+            self.authorization,
+            &json!({
+                "profile_name": self.profile,
+                "lease_attempt": self.lease_attempt,
+                "size_bytes": self.bytes,
+                "sha256": self.sha256,
+                "part_sha256": checksums,
+                "transfer_mode": self.mode,
+                "filename": self.filename,
+                "content_type": self.content_type,
+            }),
+        )
+        .await?;
+
+        if status == StatusCode::NOT_FOUND {
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            if body["code"] == "multipart_disabled" {
+                return Ok(None);
+            }
+            return Err((Some(404), "multipart_start_not_found".to_string()));
+        }
+        successful(status, "multipart_start_failed")?;
+        let session: Session =
+            serde_json::from_slice(&body).map_err(|_| error("multipart_invalid_session"))?;
+        if session.parts.len() != checksums.len()
+            || uuid::Uuid::parse_str(&session.session_id).is_err()
+        {
+            return Err(error("multipart_invalid_part_count"));
+        }
+
+        stream::iter(session.parts.into_iter().zip(checksums).enumerate())
+            .map(|(index, (part, checksum))| self.send_part(client, index, part, checksum))
+            .buffer_unordered(CONCURRENT_PARTS)
+            .try_for_each(|()| async { Ok(()) })
+            .await?;
+
+        let (status, body) = post(
+            client,
+            &format!("{}/complete", self.endpoint),
+            self.authorization,
+            &json!({
+                "session_id": session.session_id,
+                "profile_name": self.profile,
+                "lease_attempt": self.lease_attempt,
+            }),
+        )
+        .await?;
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let code = match body["code"].as_str() {
+                Some("challenge_blocked") => "challenge_blocked",
+                Some("upstream_error_page") => "upstream_error_page",
+                Some("upstream_empty_body") => "upstream_empty_body",
+                Some("challenge_or_html_payload") => "challenge_or_html_payload",
+                Some("sha256_mismatch") => "sha256_mismatch",
+                _ => "multipart_complete_failed",
+            };
+            return Err((Some(422), code.to_string()));
+        }
+        successful(status, "multipart_complete_failed")?;
+        let receipt: Value =
+            serde_json::from_slice(&body).map_err(|_| error("multipart_invalid_receipt"))?;
+        if receipt["size_bytes"].as_u64() != Some(self.bytes)
+            || receipt["sha256"].as_str() != Some(self.sha256)
+        {
+            return Err(error("multipart_invalid_receipt"));
+        }
+
+        Ok(Some(receipt))
+    }
+
+    async fn checksums(&self) -> Result<Vec<String>, UploadError> {
+        let mut file = File::open(self.path)
+            .await
+            .map_err(|_| error("multipart_file_open_failed"))?;
+        let mut buffer = vec![0; PART_BYTES.min(self.bytes as usize)];
+        let mut remaining = self.bytes as usize;
+        let mut checksums = Vec::new();
+        while remaining != 0 {
+            let length = remaining.min(PART_BYTES);
+            let chunk = &mut buffer[..length];
+            file.read_exact(chunk)
+                .await
+                .map_err(|_| error("multipart_file_read_failed"))?;
+            checksums.push(STANDARD.encode(Sha256::digest(chunk)));
+            remaining -= length;
+        }
+        Ok(checksums)
+    }
+
+    async fn send_part(
+        &self,
+        client: &Client,
+        index: usize,
+        part: Part,
+        checksum: String,
+    ) -> Result<(), UploadError> {
+        let offset = index * PART_BYTES;
+        let length = (self.bytes as usize - offset).min(PART_BYTES);
+        let url = Url::parse(&part.url).map_err(|_| error("multipart_invalid_url"))?;
+        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(url.scheme() == "https" || loopback && url.scheme() == "http")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || part.number != index + 1
+            || part.bytes != length
+            || part.headers.content_length != length.to_string()
+            || part.headers.checksum != checksum
+            || part.headers.payload != "UNSIGNED-PAYLOAD"
+        {
+            return Err(error("multipart_invalid_signed_part"));
+        }
+
+        let mut file = File::open(self.path)
+            .await
+            .map_err(|_| error("multipart_file_open_failed"))?;
+        file.seek(SeekFrom::Start(offset as u64))
+            .await
+            .map_err(|_| error("multipart_file_seek_failed"))?;
+        let mut chunk = vec![0; length];
+        file.read_exact(&mut chunk)
+            .await
+            .map_err(|_| error("multipart_file_read_failed"))?;
+        if STANDARD.encode(Sha256::digest(&chunk)) != checksum {
+            return Err(error("multipart_file_changed"));
+        }
+        let bytes = Bytes::from(chunk);
+        let (status, ()) = retry(|| {
+            let request = client
+                .put(url.clone())
+                .header(reqwest::header::CONTENT_LENGTH, length)
+                .header("x-amz-checksum-sha256", &part.headers.checksum)
+                .header("x-amz-content-sha256", &part.headers.payload)
+                .body(bytes.clone());
+            async move { Ok((request.send().await?.status(), ())) }
+        })
+        .await?;
+        // S3 status codes pertain to the presigned part request, not the control-plane lease.
+        if !status.is_success() {
+            return Err(error("multipart_part_failed"));
+        }
+
+        Ok(())
+    }
+}
+
+async fn post(
+    client: &Client,
+    url: &str,
+    auth: &str,
+    data: &Value,
+) -> Result<(StatusCode, Bytes), UploadError> {
+    let ua = user_agent();
+    retry(|| {
+        let request = client
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, &ua)
+            .header(HEADER_PROTOCOL, PROTOCOL_VERSION)
+            .json(data);
+        async move {
+            let response = request.send().await?;
+            let status = response.status();
+            let body = if status.is_success()
+                || matches!(
+                    status,
+                    StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+                ) {
+                response.bytes().await?
+            } else {
+                Bytes::new()
+            };
+            Ok((status, body))
+        }
+    })
+    .await
+}
+
+fn successful(status: StatusCode, reason: &str) -> Result<(), UploadError> {
+    if status.is_success() {
+        return Ok(());
+    }
+
+    Err((Some(status.as_u16()), reason.to_string()))
+}
+
+async fn retry<T, F>(request: impl Fn() -> F) -> Result<(StatusCode, T), UploadError>
+where
+    F: Future<Output = reqwest::Result<(StatusCode, T)>>,
+{
+    let mut retries = [Duration::from_millis(200), Duration::from_secs(1)].into_iter();
+    loop {
+        let delay = retries.next();
+        match request().await {
+            Ok(response) if delay.is_none() || !transient(response.0) => {
+                return Ok(response);
+            }
+            Err(_) if delay.is_none() => return Err(error("multipart_transport_failed")),
+            _ => {}
+        }
+        tokio::time::sleep(delay.expect("remaining retry")).await;
+    }
+}
+
+fn transient(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+        )
+}
+
+fn error(reason: &str) -> UploadError {
+    (None, reason.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn direct_upload_retries_the_failed_part_and_incomplete_receipt() {
+        let payload = b"fixture-document";
+        let checksum = STANDARD.encode(Sha256::digest(payload));
+        let sha = hex::encode(Sha256::digest(payload));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), payload).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint =
+            format!("{base}/api/browsehub/v1/tasks/5e6837f1-dc90-48fa-bdfe-54de638e5c4c/multipart");
+        let test_sha = sha.clone();
+        let server = tokio::spawn(async move {
+            for (index, operation) in ["start", "part", "part", "complete", "complete"]
+                .into_iter()
+                .enumerate()
+            {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let expected = match operation {
+                    "part" => "PUT /s3/part?partNumber=1 HTTP/1.1\r\n".to_string(),
+                    _ => format!(
+                        "POST /api/browsehub/v1/tasks/5e6837f1-dc90-48fa-bdfe-54de638e5c4c/multipart/{operation} HTTP/1.1\r\n"
+                    ),
+                };
+                assert_eq!(line, expected);
+                let mut headers = reqwest::header::HeaderMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        value.trim().parse().unwrap(),
+                    );
+                }
+                let length: usize = headers["content-length"].to_str().unwrap().parse().unwrap();
+                let mut bytes = vec![0; length];
+                socket.read_exact(&mut bytes).await.unwrap();
+                let status = if index == 1 {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let response = match operation {
+                    "start" => {
+                        assert_eq!(headers["authorization"], "Bearer fixture");
+                        assert_eq!(headers["x-browsehub-protocol"], "1");
+                        let init: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(init["part_sha256"][0], checksum);
+                        json!({
+                            "session_id": "5e6837f1-dc90-48fa-bdfe-54de638e5c4c",
+                            "parts": [{"number": 1, "bytes": payload.len(), "url": format!("{base}/s3/part?partNumber=1"),
+                                "headers": {"content-length": payload.len().to_string(), "x-amz-checksum-sha256": checksum, "x-amz-content-sha256": "UNSIGNED-PAYLOAD"}}],
+                        })
+                    }
+                    "part" => {
+                        assert!(!headers.contains_key("authorization"));
+                        assert_eq!(headers["x-amz-checksum-sha256"], checksum);
+                        assert_eq!(bytes, payload);
+                        json!(null)
+                    }
+                    "complete" => {
+                        assert_eq!(headers["authorization"], "Bearer fixture");
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(body["session_id"], "5e6837f1-dc90-48fa-bdfe-54de638e5c4c");
+                        assert_eq!(body["lease_attempt"], 7);
+                        json!({"size_bytes": payload.len(), "sha256": test_sha})
+                    }
+                    _ => unreachable!(),
+                }.to_string();
+                let body = if index == 3 {
+                    &response[..5]
+                } else {
+                    &response
+                };
+                socket.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", response.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let upload = Upload {
+            endpoint: &endpoint,
+            authorization: "Bearer fixture",
+            path: file.path(),
+            profile: "test-profile",
+            lease_attempt: 7,
+            bytes: payload.len() as u64,
+            sha256: &sha,
+            mode: "browser_fetch",
+            filename: None,
+            content_type: None,
+        };
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        assert!(upload.send(&client).await.unwrap().is_some());
+        server.await.unwrap();
+    }
+}

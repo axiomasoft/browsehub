@@ -1,0 +1,193 @@
+[
+  {
+    "name": "empty_body_beats_everything",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "default",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [{ "type": "status_in", "values": [403] }],
+      "error_page_markers": [],
+      "disallow_html_when_binary": true,
+      "max_empty_body_retries": 2
+    },
+    "status": 403,
+    "headers": {},
+    "content_type": "text/html",
+    "prefix_b64": "",
+    "allow_html": false,
+    "expected_verdict": "empty_body"
+  },
+  {
+    "name": "challenge_substring_ci",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [{ "type": "substring_ci", "value": "verify that you are human" }],
+      "error_page_markers": [{ "type": "title_regex", "value": "^maintenance" }],
+      "disallow_html_when_binary": true
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "text/html; charset=utf-8",
+    "prefix_b64": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PHRpdGxlPk1haW50ZW5hbmNlPC90aXRsZT48L2hlYWQ+PGJvZHk+UGxlYXNlIFZFUklGWSBUSEFUIFlPVSBBUkUgSFVNQU4uPC9ib2R5PjwvaHRtbD4=",
+    "allow_html": true,
+    "expected_verdict": "challenge_required"
+  },
+  {
+    "name": "challenge_header_ci",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [{ "type": "header_ci", "name": "X-Antibot-Action", "value": "challenge" }],
+      "error_page_markers": [],
+      "disallow_html_when_binary": true
+    },
+    "status": 403,
+    "headers": { "x-antibot-action": "JS-Challenge-Required" },
+    "content_type": "text/plain",
+    "prefix_b64": "Y2hhbGxlbmdl",
+    "allow_html": false,
+    "expected_verdict": "challenge_required"
+  },
+  {
+    "name": "challenge_status_in",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [{ "type": "status_in", "values": [429] }],
+      "error_page_markers": [],
+      "disallow_html_when_binary": false
+    },
+    "status": 429,
+    "headers": {},
+    "content_type": "application/json",
+    "prefix_b64": "eyJlcnJvciI6InJhdGVfbGltaXRlZCJ9",
+    "allow_html": false,
+    "expected_verdict": "challenge_required"
+  },
+  {
+    "name": "challenge_cookie_required_missing",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [{ "type": "cookie_required", "value": "challenge-auth" }],
+      "error_page_markers": [],
+      "disallow_html_when_binary": false
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "text/html",
+    "prefix_b64": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGJvZHk+T0s8L2JvZHk+PC9odG1sPg==",
+    "allow_html": true,
+    "cookies": "session=abc",
+    "expected_verdict": "challenge_required"
+  },
+  {
+    "name": "challenge_cookie_required_present",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [{ "type": "cookie_required", "value": "challenge-auth" }],
+      "error_page_markers": [],
+      "disallow_html_when_binary": false
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "text/html",
+    "prefix_b64": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGJvZHk+T0s8L2JvZHk+PC9odG1sPg==",
+    "allow_html": true,
+    "cookies": "challenge-auth-1=tok123; session=abc",
+    "expected_verdict": "ok"
+  },
+  {
+    "name": "error_page_title_regex",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [],
+      "error_page_markers": [{ "type": "title_regex", "value": "^(maintenance|service unavailable)" }],
+      "disallow_html_when_binary": true
+    },
+    "status": 503,
+    "headers": {},
+    "content_type": "text/html",
+    "prefix_b64": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PHRpdGxlPlNlcnZpY2UgVW5hdmFpbGFibGU8L3RpdGxlPjwvaGVhZD48Ym9keT5UcnkgbGF0ZXI8L2JvZHk+PC9odG1sPg==",
+    "allow_html": true,
+    "expected_verdict": "upstream_error_page"
+  },
+  {
+    "name": "unexpected_html_with_bom_and_spaces",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [],
+      "error_page_markers": [],
+      "disallow_html_when_binary": true
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "application/octet-stream",
+    "prefix_b64": "77u/ICAgPCFET0NUWVBFIEhUTUw+PGh0bWw+PGJvZHk+dW5leHBlY3RlZDwvYm9keT48L2h0bWw+",
+    "allow_html": false,
+    "expected_verdict": "unexpected_html"
+  },
+  {
+    "name": "unexpected_html_by_content_type",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [],
+      "error_page_markers": [],
+      "disallow_html_when_binary": true
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "text/html; charset=utf-8",
+    "prefix_b64": "cGxhaW4gdGV4dCBib2R5",
+    "allow_html": false,
+    "expected_verdict": "unexpected_html"
+  },
+  {
+    "name": "allow_html_permits_html_when_clean",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [],
+      "error_page_markers": [{ "type": "title_regex", "value": "^maintenance" }],
+      "allow_html_marker": "data-detail-page",
+      "disallow_html_when_binary": true
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "text/html; charset=utf-8",
+    "prefix_b64": "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PHRpdGxlPk1haW50ZW5hbmNlIGd1aWRlPC90aXRsZT48L2hlYWQ+PGJvZHkgZGF0YS1kZXRhaWwtcGFnZT0iMSI+T0s8L2JvZHk+PC9odG1sPg==",
+    "allow_html": true,
+    "expected_verdict": "ok"
+  },
+  {
+    "name": "legitimate_xml_and_pdf_binary_ok",
+    "profile": {
+      "schema_version": 1,
+      "profile_key": "portal",
+      "body_prefix_bytes": 8192,
+      "challenge_markers": [],
+      "error_page_markers": [],
+      "disallow_html_when_binary": true
+    },
+    "status": 200,
+    "headers": {},
+    "content_type": "application/xml",
+    "prefix_b64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48Um9vdD48SXRlbT5PSzwvSXRlbT48L1Jvb3Q+",
+    "allow_html": false,
+    "expected_verdict": "ok"
+  }
+]

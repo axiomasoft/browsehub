@@ -1,0 +1,40 @@
+# Rust
+/worker/target/
+**/target/
+
+# Node / JS
+/node_modules/
+**/node_modules/
+
+# PHP / Composer
+/vendor/
+/packages/*/vendor/
+/.phpunit.cache/
+/.phpunit.result.cache
+/build/
+
+# Secrets, keys, extensions, proxy lists, local DBs
+*.pem
+*.key
+*.crx
+*.sqlite*
+*.dpapi
+*.sock
+*.lock
+!/worker/Cargo.lock
+*.log
+resources/proxies/list.json
+.env
+.env.*
+!.env.example
+
+# IDE / Agent artifacts
+/.mcp.json
+/.cursor/
+/.agents/
+/.claude/
+/.codex/
+/.gemini/
+__pycache__/
+*.pyc
+.DS_Store
