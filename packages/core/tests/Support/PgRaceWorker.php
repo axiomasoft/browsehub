@@ -2,12 +2,38 @@
 
 declare(strict_types=1);
 
+use BrowseHub\Application\Control\ControlOutbox;
+use BrowseHub\Application\Sync\WorkstationSyncService;
+use BrowseHub\Application\Tasks\UploadLockGuard;
+use BrowseHub\Configuration\CentrifugoOptions;
+use BrowseHub\Configuration\ChallengeProfilesOptions;
+use BrowseHub\Configuration\LocksOptions;
+use BrowseHub\Configuration\TasksOptions;
+use BrowseHub\Contracts\Proxy\ProxyProvider;
+use BrowseHub\Contracts\Storage\ArtifactStorage;
+use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
+use BrowseHub\Domain\Dto\ResolvedUpstreamProxy;
+use BrowseHub\Domain\Dto\RouteDescriptor;
+use BrowseHub\Domain\Dto\StagedArtifact;
+use BrowseHub\Domain\Dto\StoredArtifact;
+use BrowseHub\Domain\Dto\UpstreamResolutionResult;
+use BrowseHub\Infrastructure\Challenges\ConfigChallengeProfileProvider;
+use BrowseHub\Infrastructure\Eloquent\Task;
+use BrowseHub\Infrastructure\Repositories\TaskRepository;
+use BrowseHub\Infrastructure\Repositories\WorkstationRepository;
+use Illuminate\Database\ConnectionResolver;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\PostgresConnection;
+use Psr\Log\NullLogger;
+
 require dirname(__DIR__, 4).'/vendor/autoload.php';
 
 /**
  * Isolated PostgreSQL connection worker for BrowseHub multi-session concurrency race tests.
+ * Executes real production classes (`TaskRepository`, `WorkstationSyncService`, `UploadLockGuard`).
  */
 $payload = json_decode((string) ($argv[1] ?? '{}'), true, flags: JSON_THROW_ON_ERROR);
+
 $pdo = new PDO(
     (string) $payload['dsn'],
     (string) $payload['user'],
@@ -21,75 +47,232 @@ $pdo->exec('SET search_path TO '.(string) $payload['schema']);
 $pdo->exec("SET application_name TO '".str_replace("'", "''", (string) $payload['app'])."'");
 $pdo->exec("SET lock_timeout TO '4s'");
 
+$dbName = (string) ($pdo->query('SELECT current_database()')->fetchColumn() ?: 'postgres');
+$connection = new PostgresConnection($pdo, $dbName, '', [
+    'driver' => 'pgsql',
+    'database' => $dbName,
+    'prefix' => '',
+    'name' => 'pgsql',
+]);
+
+$resolver = new ConnectionResolver(['pgsql' => $connection]);
+$resolver->setDefaultConnection('pgsql');
+Model::setConnectionResolver($resolver);
+
+$proxyProvider = new class implements ProxyProvider
+{
+    public function listActiveRoutesForPool(string $routePoolKey, bool $includeDirect = false): array
+    {
+        return [];
+    }
+
+    public function listPoolKeysForRoute(string $routeRef): array
+    {
+        return ['pool-alpha'];
+    }
+
+    public function describeRoute(string $routeRef): ?RouteDescriptor
+    {
+        return new RouteDescriptor($routeRef, 'route-alpha', 2, 3, 4, false, true, false, false, false);
+    }
+
+    public function describeRoutes(array $routeRefs): array
+    {
+        $out = [];
+        foreach ($routeRefs as $ref) {
+            $out[$ref] = $this->describeRoute($ref);
+        }
+
+        return $out;
+    }
+
+    public function resolveUpstream(string $routeRef): UpstreamResolutionResult
+    {
+        return UpstreamResolutionResult::ok(new ResolvedUpstreamProxy('http', '198.51.100.25', 3128, 'w', 's', 4));
+    }
+
+    public function enforceUniqueRoutePerWorkstation(): bool
+    {
+        return true;
+    }
+};
+
+$outbox = new ControlOutbox($connection, new CentrifugoOptions(pushEnabled: true, channelNamespaces: ['browsehub']), $proxyProvider);
+$locksOptions = new LocksOptions;
+$tasksOptions = new TasksOptions(leaseGraceSeconds: 30);
+
+$waitBarrier = static function (PDO $pdo, ?string $barrierKey): void {
+    if ($barrierKey === null || $barrierKey === '') {
+        return;
+    }
+    $stmt = $pdo->prepare('SELECT pg_advisory_lock_shared(hashtextextended(:k, 0)), pg_advisory_unlock_shared(hashtextextended(:k, 0))');
+    $stmt->execute([':k' => $barrierKey]);
+};
+
 $mode = (string) $payload['mode'];
 
 try {
     if ($mode === 'claim_next') {
-        $pdo->beginTransaction();
-        $stmt = $pdo->prepare(<<<'SQL'
-            WITH candidates AS (
-                SELECT t.id
-                FROM bh_tasks t
-                WHERE t.status = 'pending'
-                  AND t.route_pool_key = :pool
-                ORDER BY t.created_at ASC, t.id ASC
-                LIMIT 10
-            ),
-            locked AS (
-                SELECT t.id
-                FROM bh_tasks t
-                INNER JOIN candidates c ON c.id = t.id
-                WHERE t.status = 'pending'
-                ORDER BY t.created_at ASC, t.id ASC
-                FOR UPDATE OF t SKIP LOCKED
-                LIMIT 1
-            )
-            UPDATE bh_tasks t
-            SET status = 'leased',
-                assigned_workstation_id = :ws,
-                assigned_profile_name = :profile,
-                attempts = t.attempts + 1,
-                lease_until = clock_timestamp() + interval '300 seconds',
-                updated_at = clock_timestamp()
-            FROM locked
-            WHERE t.id = locked.id
-            RETURNING t.id, t.attempts
-            SQL);
-        $stmt->execute([
-            ':pool' => (string) $payload['pool'],
-            ':ws' => (string) $payload['ws'],
-            ':profile' => (string) $payload['profile'],
-        ]);
-        $row = $stmt->fetch() ?: null;
-        $pdo->commit();
-        echo json_encode(['status' => 'ok', 'claimed' => $row], JSON_THROW_ON_ERROR);
+        $waitBarrier($pdo, is_string($payload['barrier_key'] ?? null) ? $payload['barrier_key'] : null);
+
+        $repo = new TaskRepository($connection, $tasksOptions, $locksOptions, $outbox);
+        /** @var list<string> $pools */
+        $pools = $payload['pools'] ?? [(string) $payload['pool']];
+        /** @var list<string> $ops */
+        $ops = $payload['ops'] ?? ['fetch_binary'];
+        $claimed = $repo->claimNext(
+            workstationId: (string) $payload['ws'],
+            profileName: (string) $payload['profile'],
+            poolKeys: $pools,
+            allowedOperations: $ops,
+            bindingNamespace: is_string($payload['namespace'] ?? null) ? $payload['namespace'] : 'default',
+            leaseSeconds: 120,
+        );
+
+        echo json_encode([
+            'status' => 'ok',
+            'claimed' => $claimed instanceof Task ? ['id' => $claimed->id, 'attempts' => $claimed->attempts] : null,
+        ], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
-    if ($mode === 'lock_owner_then_task') {
-        $pdo->beginTransaction();
-        $ownerStmt = $pdo->prepare('SELECT id FROM bh_test_owners WHERE id = :oid FOR UPDATE');
-        $ownerStmt->execute([':oid' => (string) $payload['owner_id']]);
-        $ownerStmt->fetch();
+    if ($mode === 'reconcile_race' || $mode === 'expire_race' || $mode === 'mark_uploaded_race') {
+        $ownerId = (string) $payload['owner_id'];
+        $barrierKey = is_string($payload['barrier_key'] ?? null) ? $payload['barrier_key'] : null;
 
-        $taskStmt = $pdo->prepare('SELECT id, status FROM bh_tasks WHERE id = :tid FOR UPDATE');
-        $taskStmt->execute([':tid' => (string) $payload['task_id']]);
-        $task = $taskStmt->fetch();
+        $observer = new class($connection, $pdo, $ownerId, $barrierKey, $waitBarrier) implements TaskLifecycleObserver
+        {
+            /** @param Closure(PDO, ?string): void $waitBarrier */
+            public function __construct(
+                private PostgresConnection $db,
+                private PDO $pdo,
+                private string $ownerId,
+                private ?string $barrierKey,
+                private Closure $waitBarrier,
+            ) {}
 
-        $upd = $pdo->prepare('UPDATE bh_test_owners SET touch_count = touch_count + 1 WHERE id = :oid');
-        $upd->execute([':oid' => (string) $payload['owner_id']]);
+            public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void
+            {
+                ($this->waitBarrier)($this->pdo, $this->barrierKey);
+                $this->db->selectOne('SELECT id FROM bh_test_owners WHERE id = ? FOR UPDATE', [$this->ownerId]);
+            }
 
-        $pdo->commit();
-        echo json_encode(['status' => 'ok', 'task' => $task], JSON_THROW_ON_ERROR);
+            public function onUploaded(Task $task, StoredArtifact $artifact): void
+            {
+                $this->db->table('bh_test_owners')->where('id', $this->ownerId)->increment('touch_count');
+            }
+
+            public function onFailed(Task $task, string $errorCode, ?string $detail): void
+            {
+                $this->db->table('bh_test_owners')->where('id', $this->ownerId)->increment('touch_count');
+            }
+
+            public function onConsumed(Task $task): void {}
+        };
+
+        $storage = new class implements ArtifactStorage
+        {
+            public function stageStream(Task $task, mixed $stream, int $expectedBytes, string $expectedSha256, ?string $filename, ?string $mime): StagedArtifact
+            {
+                throw new LogicException('Not used in worker');
+            }
+
+            public function commitLocked(Task $task, StagedArtifact $staged): StoredArtifact
+            {
+                return new StoredArtifact(
+                    artifactRef: 'committed/'.$task->id.'/'.$staged->sha256,
+                    filename: $staged->filename,
+                    mime: $staged->mime,
+                    sizeBytes: $staged->sizeBytes,
+                    sha256: $staged->sha256,
+                    detectedExtension: $staged->detectedExtension,
+                );
+            }
+
+            public function cleanupStaged(StagedArtifact $staged): void {}
+        };
+
+        $repo = new TaskRepository(
+            db: $connection,
+            tasksOptions: $tasksOptions,
+            locksOptions: $locksOptions,
+            outbox: $outbox,
+            storage: $storage,
+            observer: $observer,
+        );
+
+        if ($mode === 'reconcile_race') {
+            $reconciled = $repo->reconcileOrphanedTasks(limit: 10, isOrphaned: static fn (Task $t): bool => $t->id === (string) $payload['task_id']);
+            echo json_encode(['status' => 'ok', 'reconciled' => $reconciled], JSON_THROW_ON_ERROR);
+            exit(0);
+        }
+
+        if ($mode === 'expire_race') {
+            $expired = $repo->expireExhaustedLeases(['pool-alpha']);
+            echo json_encode(['status' => 'ok', 'expired' => $expired], JSON_THROW_ON_ERROR);
+            exit(0);
+        }
+
+        $sha = hash('sha256', '%PDF-1.4');
+        $staged = new StagedArtifact('tmp/'.$payload['task_id'], $sha, 8, 'doc.pdf', 'application/pdf', 'pdf');
+        $res = $repo->markUploaded(
+            taskId: (string) $payload['task_id'],
+            workstationId: (string) $payload['ws'],
+            profileName: (string) $payload['profile'],
+            leaseAttempt: (int) $payload['attempt'],
+            staged: $staged,
+            transportTier: 'browser_download',
+            multipart: false,
+        );
+        echo json_encode(['status' => 'ok', 'outcome' => $res['outcome']], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($mode === 'hold_upload_lock') {
+        $guard = new UploadLockGuard($connection, $locksOptions);
+        $taskId = (string) $payload['task_id'];
+        $acquired = $guard->tryAcquire($taskId);
+        if (! $acquired) {
+            echo json_encode(['status' => 'ok', 'acquired' => false], JSON_THROW_ON_ERROR);
+            exit(0);
+        }
+
+        try {
+            // Signal readiness and block on barrier until parent finishes testing 409 upload_in_progress.
+            $waitBarrier($pdo, is_string($payload['barrier_key'] ?? null) ? $payload['barrier_key'] : null);
+        } finally {
+            $guard->release($taskId);
+        }
+        echo json_encode(['status' => 'ok', 'acquired' => true], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
     if ($mode === 'upload_advisory') {
-        $stmt = $pdo->prepare('SELECT pg_try_advisory_lock(hashtextextended(:k, 0)) AS acquired');
-        $stmt->execute([':k' => (string) $payload['lock_key']]);
-        $row = $stmt->fetch();
-        $acquired = isset($row['acquired']) && (bool) $row['acquired'];
+        $guard = new UploadLockGuard($connection, $locksOptions);
+        $acquired = $guard->tryAcquire((string) $payload['task_id']);
+        if ($acquired) {
+            $guard->release((string) $payload['task_id']);
+        }
         echo json_encode(['status' => 'ok', 'acquired' => $acquired], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($mode === 'record_ack') {
+        $waitBarrier($pdo, is_string($payload['barrier_key'] ?? null) ? $payload['barrier_key'] : null);
+
+        $sync = new WorkstationSyncService(
+            db: $connection,
+            workstations: new WorkstationRepository($connection),
+            proxyProvider: $proxyProvider,
+            challengeProfiles: new ConfigChallengeProfileProvider(new ChallengeProfilesOptions),
+            outbox: $outbox,
+            logger: new NullLogger,
+        );
+
+        /** @var list<array<string, mixed>> $items */
+        $items = $payload['items'];
+        $res = $sync->recordAckBatch((string) $payload['ws'], $items);
+        echo json_encode(['status' => 'ok', 'result' => $res], JSON_THROW_ON_ERROR);
         exit(0);
     }
 

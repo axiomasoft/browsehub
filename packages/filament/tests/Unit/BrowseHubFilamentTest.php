@@ -9,6 +9,7 @@ use BrowseHub\Filament\Support\BrowseHubAccess;
 use BrowseHub\Filament\Tests\FilamentTestCase;
 use BrowseHub\Filament\Widgets\WorkstationsOverviewWidget;
 use Illuminate\Foundation\Auth\User;
+use Packman\Filament\Contracts\FilamentSurfaceGate;
 
 uses(FilamentTestCase::class);
 
@@ -44,6 +45,10 @@ it('registers BrowseHubPlugin, WorkstationResource, OverviewWidget, and en/ru tr
     });
 
     expect(BrowseHubAccess::canPerform('viewAny'))->toBeTrue();
+
+    // Fail-closed when FilamentSurfaceGate is unbound even with an authenticated user.
+    app()->offsetUnset(FilamentSurfaceGate::class);
+    expect(BrowseHubAccess::canPerform('viewAny'))->toBeFalse();
 });
 
 it('keeps BrowseHubFilamentServiceProvider within 80 lines', function (): void {

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BrowseHub\Application\Tasks;
 
 use BrowseHub\Contracts\Challenges\PayloadValidator;
+use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
 use BrowseHub\Domain\Dto\CompletedMultipart;
 use BrowseHub\Domain\Dto\PayloadValidationResult;
@@ -25,6 +26,7 @@ final readonly class MultipartUploadService
         private TaskRepository $tasks,
         private MultipartArtifactStorage $storage,
         private PayloadValidator $validator,
+        private ?ArtifactStorage $artifactStorage = null,
     ) {}
 
     public function isEnabled(): bool
@@ -170,12 +172,12 @@ final readonly class MultipartUploadService
             return ['outcome' => 'multipart_not_found'];
         }
 
-        if (($session['workstation'] ?? null) !== $workstationId || ($session['profile'] ?? null) !== $profileName) {
-            return ['outcome' => 'forbidden'];
-        }
-
         if (($session['attempt'] ?? null) !== $leaseAttempt) {
             return ['outcome' => 'lease_superseded'];
+        }
+
+        if (($session['workstation'] ?? null) !== $workstationId || ($session['profile'] ?? null) !== $profileName) {
+            return ['outcome' => 'forbidden'];
         }
 
         if (is_array($session['receipt'] ?? null)) {
@@ -242,35 +244,42 @@ final readonly class MultipartUploadService
             : ($task->expected_filename ?? 'artifact.bin');
 
         $staged = $this->storage->promoteStaged($task, $completed, $sha256, $bytes, $filename, $detectedMime);
-        $persisted = $this->tasks->markUploaded(
-            taskId: $taskId,
-            workstationId: $workstationId,
-            profileName: $profileName,
-            leaseAttempt: $leaseAttempt,
-            staged: $staged,
-            transportTier: $transferMode,
-            multipart: true,
-        );
+        $committed = false;
 
-        if ($persisted['outcome'] !== 'uploaded' || ! isset($persisted['artifact'])) {
-            $this->safeCleanupPromoted($staged);
+        try {
+            $persisted = $this->tasks->markUploaded(
+                taskId: $taskId,
+                workstationId: $workstationId,
+                profileName: $profileName,
+                leaseAttempt: $leaseAttempt,
+                staged: $staged,
+                transportTier: $transferMode,
+                multipart: true,
+            );
 
-            return ['outcome' => $persisted['outcome']];
+            if ($persisted['outcome'] !== 'uploaded' || ! isset($persisted['artifact'])) {
+                return ['outcome' => $persisted['outcome']];
+            }
+
+            $committed = true;
+            $artifact = $persisted['artifact'];
+
+            return [
+                'outcome' => 'uploaded',
+                'receipt' => [
+                    'task_id' => $taskId,
+                    'artifact_ref' => $artifact->artifactRef,
+                    'size_bytes' => $artifact->sizeBytes,
+                    'sha256' => $artifact->sha256,
+                    'detected_extension' => $artifact->detectedExtension,
+                ],
+            ];
+        } finally {
+            if (! $committed) {
+                $this->safeCleanupPromoted($staged);
+            }
+            $this->safeDeleteStaging($completed);
         }
-
-        $this->safeDeleteStaging($completed);
-        $artifact = $persisted['artifact'];
-
-        return [
-            'outcome' => 'uploaded',
-            'receipt' => [
-                'task_id' => $taskId,
-                'artifact_ref' => $artifact->artifactRef,
-                'size_bytes' => $artifact->sizeBytes,
-                'sha256' => $artifact->sha256,
-                'detected_extension' => $artifact->detectedExtension,
-            ],
-        ];
     }
 
     /** @param array<string, mixed> $session */
@@ -299,10 +308,20 @@ final readonly class MultipartUploadService
 
     private function safeCleanupPromoted(StagedArtifact $staged): void
     {
-        try {
-            $this->storage->deleteStaging($staged->stagingKey);
-        } catch (\Throwable) {
-            // Best-effort cleanup when lease was superseded before commit.
+        if ($this->artifactStorage !== null) {
+            try {
+                $this->artifactStorage->cleanupStaged($staged);
+            } catch (\Throwable) {
+                // Best-effort cleanup of promoted artifact and host quota reservation.
+            }
+        }
+
+        if (! ($this->artifactStorage instanceof MultipartArtifactStorage)) {
+            try {
+                $this->storage->deleteStaging($staged->stagingKey);
+            } catch (\Throwable) {
+                // Best-effort cleanup when commit fails or lease was superseded.
+            }
         }
     }
 

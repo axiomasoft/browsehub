@@ -55,11 +55,7 @@ final readonly class BrowseHubPanelProvider implements PanelProvider
         }
 
         if ($this->authorizer === null) {
-            return new PanelAccess(
-                view: true,
-                actions: array_keys(self::ACTION_PERMISSIONS),
-                reason: null,
-            );
+            return PanelAccess::deny('authorizer_unbound');
         }
 
         $this->tenants?->resolveTenantKey();

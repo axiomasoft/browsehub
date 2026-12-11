@@ -84,6 +84,26 @@ it('handles nested reentrant CatalogAuthRunner calls and resets depth when an ex
     expect($after)->toBe('recovered')
         ->and($opens)->toBe(3)
         ->and($closes)->toBe(3);
+
+    $shouldFailOpen = true;
+    $flakyRunner = new ReentrantCatalogAuthRunner(function () use (&$shouldFailOpen, &$opens, &$closes): Closure {
+        if ($shouldFailOpen) {
+            throw new LogicException('Conflicting maintenance context');
+        }
+        $opens++;
+
+        return function () use (&$closes): void {
+            $closes++;
+        };
+    });
+
+    expect(fn () => $flakyRunner->runWithCatalogReadAccess(static fn (): string => 'unreachable'))
+        ->toThrow(LogicException::class, 'Conflicting maintenance context');
+
+    $shouldFailOpen = false;
+    expect($flakyRunner->runWithCatalogReadAccess(static fn (): string => 'reopened'))->toBe('reopened')
+        ->and($opens)->toBe(4)
+        ->and($closes)->toBe(4);
 });
 
 it('never resolves secrets in describeRoute/describeRoutes and resolves upstream on resolveUpstream', function (): void {

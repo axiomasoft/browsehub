@@ -19,10 +19,14 @@ use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Proxy\DirectProxyProvider;
 use BrowseHub\Infrastructure\Proxy\StaticConfigProxyProvider;
 use BrowseHub\Infrastructure\Storage\FlysystemArtifactStorage;
+use BrowseHub\Panels\BrowseHubPanelProvider;
 use BrowseHub\Plugins\BrowseHubCorePlugin;
 use Illuminate\Filesystem\FilesystemManager;
+use Packman\Context\Data\ScopeRef;
 use Packman\Doctor\Data\DoctorContext;
 use Packman\Doctor\Enums\Severity;
+use Packman\Panels\Data\Panel\PanelContext;
+use Packman\Panels\Data\Panel\PanelReference;
 use Proxyma\Contracts\Catalog\CatalogQueries;
 
 uses(CoreTestCase::class);
@@ -216,4 +220,16 @@ it('compares b:r:e:c generation tuples numerically and detects blocked generatio
         ->and($sync->compareGenerations('b2:r3:e4:c5', 'b2:r3:e4:c5'))->toBe(0)
         ->and($sync->isBlockedGeneration('b2:r3:e4:c5:unhealthy'))->toBeTrue()
         ->and($sync->isBlockedGeneration('b2:r3:e4:c5'))->toBeFalse();
+});
+
+it('fails closed in BrowseHubPanelProvider when Authorizer is unbound', function (): void {
+    $provider = new BrowseHubPanelProvider(authorizer: null, tenants: null);
+    $access = $provider->access(
+        new PanelContext(tenant: new ScopeRef('tenant-1'), actorKind: 'user', actorId: '42'),
+        new PanelReference(providerKey: 'browsehub', panelId: 'admin', parent: null),
+    );
+
+    expect($access->view)->toBeFalse()
+        ->and($access->actions)->toBe([])
+        ->and($access->reason)->toBe('authorizer_unbound');
 });

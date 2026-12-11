@@ -214,6 +214,7 @@ final readonly class TaskRepository
 
         if (
             $existing->status === TaskStatus::Leased
+            && $existing->attempts === $leaseAttempt
             && ($existing->assigned_workstation_id !== $workstationId || $existing->assigned_profile_name !== $profileName)
         ) {
             return ['outcome' => 'forbidden'];
@@ -805,12 +806,12 @@ final readonly class TaskRepository
             return 'lease_superseded';
         }
 
-        if ($task->assigned_workstation_id !== $workstationId || $task->assigned_profile_name !== $profileName) {
-            return 'forbidden';
-        }
-
         if ($task->attempts !== $leaseAttempt) {
             return 'lease_superseded';
+        }
+
+        if ($task->assigned_workstation_id !== $workstationId || $task->assigned_profile_name !== $profileName) {
+            return 'forbidden';
         }
 
         return null;

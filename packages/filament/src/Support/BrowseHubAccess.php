@@ -28,7 +28,7 @@ final class BrowseHubAccess
 
             $plugin = BrowseHubPlugin::current($panel);
             if (! app()->bound(FilamentSurfaceGate::class)) {
-                return Filament::auth()->user() !== null;
+                return false;
             }
 
             return app(FilamentSurfaceGate::class)

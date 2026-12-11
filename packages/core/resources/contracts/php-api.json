@@ -941,6 +941,15 @@
                             "optional": false,
                             "default": null,
                             "flags": 4
+                        },
+                        {
+                            "name": "artifactStorage",
+                            "type": "?BrowseHub\\Contracts\\Storage\\ArtifactStorage",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 4
                         }
                     ],
                     "return": null,

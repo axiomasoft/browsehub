@@ -37,10 +37,12 @@ final class ReentrantCatalogAuthRunner implements CatalogAuthRunner
             return $callback();
         }
 
+        $closeScope = null;
         $this->depth++;
-        $closeScope = $this->openScope !== null ? ($this->openScope)() : null;
 
         try {
+            $closeScope = $this->openScope !== null ? ($this->openScope)() : null;
+
             return $callback();
         } finally {
             try {

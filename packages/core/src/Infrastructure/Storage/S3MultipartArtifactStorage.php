@@ -154,7 +154,10 @@ final readonly class S3MultipartArtifactStorage implements MultipartArtifactStor
             if ($error->getStatusCode() !== 404) {
                 throw $error;
             }
-            $list = $this->execute($adapter, 'ListParts', $stagingKey, ['UploadId' => $uploadId, 'MaxParts' => 33]);
+            $list = $this->execute($adapter, 'ListParts', $stagingKey, [
+                'UploadId' => $uploadId,
+                'MaxParts' => max(64, count($checksums)),
+            ]);
             $uploaded = $list->get('Parts');
             if ($list->get('IsTruncated') === true || ! is_array($uploaded) || count($uploaded) !== count($checksums)) {
                 throw new DomainException('Multipart upload is incomplete.');

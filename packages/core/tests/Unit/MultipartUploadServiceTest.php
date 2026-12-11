@@ -11,23 +11,29 @@ use Aws\Signature\S3SignatureV4;
 use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Tasks\MultipartUploadService;
 use BrowseHub\Configuration\CentrifugoOptions;
+use BrowseHub\Configuration\ChallengeProfilesOptions;
 use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\MultipartOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Challenges\PayloadValidator;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
+use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
+use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\CoreTestCase;
 use BrowseHub\Domain\Dto\CompletedMultipart;
 use BrowseHub\Domain\Dto\PayloadValidationResult;
 use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Domain\Dto\StoredArtifact;
+use BrowseHub\Infrastructure\Challenges\ConfigChallengeProfileProvider;
+use BrowseHub\Infrastructure\Challenges\DefaultHtmlGuardValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
 use BrowseHub\Infrastructure\Storage\S3MultipartArtifactStorage;
 use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\SQLiteConnection;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -36,7 +42,7 @@ use League\Flysystem\Filesystem;
 
 uses(CoreTestCase::class);
 
-function makeTaskRepoForMultipart(ConnectionInterface $db): TaskRepository
+function makeTaskRepoForMultipart(ConnectionInterface $db, ?ArtifactStorage $storage = null, ?TaskLifecycleObserver $observer = null): TaskRepository
 {
     $outbox = new ControlOutbox($db, new CentrifugoOptions(pushEnabled: false), Mockery::mock(ProxyProvider::class));
 
@@ -45,7 +51,120 @@ function makeTaskRepoForMultipart(ConnectionInterface $db): TaskRepository
         tasksOptions: new TasksOptions,
         locksOptions: new LocksOptions,
         outbox: $outbox,
+        storage: $storage,
+        observer: $observer,
     );
+}
+
+function makeSqliteTaskDb(): SQLiteConnection
+{
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+    $connection = new class($pdo, ':memory:', '', ['name' => 'sqlite_mp']) extends SQLiteConnection
+    {
+        public function selectOne($query, $bindings = [], $useReadPdo = true)
+        {
+            return parent::selectOne(str_replace(' FOR UPDATE', '', (string) $query), $bindings, $useReadPdo);
+        }
+    };
+
+    app('db')->extend('sqlite_mp_driver', static fn (): SQLiteConnection => $connection);
+    config()->set('database.connections.sqlite_mp', [
+        'driver' => 'sqlite_mp_driver',
+        'database' => ':memory:',
+    ]);
+    app('db')->purge('sqlite_mp');
+
+    $connection->statement(<<<'SQL'
+        CREATE TABLE bh_tasks (
+            id TEXT PRIMARY KEY,
+            consumer_key TEXT NOT NULL,
+            consumer_ref TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            operation_kind TEXT NOT NULL,
+            namespace TEXT NULL,
+            target_url TEXT NOT NULL,
+            referer_url TEXT NULL,
+            allowed_redirect_hosts TEXT NULL,
+            expected_filename TEXT NULL,
+            route_pool_key TEXT NOT NULL,
+            challenge_profile_key TEXT NULL,
+            allow_html INTEGER NOT NULL DEFAULT 0,
+            max_bytes INTEGER NOT NULL,
+            context_payload TEXT NOT NULL DEFAULT '{}',
+            assigned_workstation_id TEXT NULL,
+            assigned_profile_name TEXT NULL,
+            status TEXT NOT NULL,
+            transport_tier TEXT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            lease_until TEXT NULL,
+            last_heartbeat_at TEXT NULL,
+            bytes_transferred INTEGER NULL,
+            artifact_ref TEXT NULL,
+            artifact_filename TEXT NULL,
+            artifact_mime TEXT NULL,
+            artifact_size_bytes INTEGER NULL,
+            artifact_sha256 BLOB NULL,
+            error_code TEXT NULL,
+            error_detail TEXT NULL,
+            multipart_upload TEXT NULL,
+            created_at TEXT NULL,
+            updated_at TEXT NULL
+        )
+    SQL);
+
+    return $connection;
+}
+
+/** @return array{task_id: string, session_id: string, workstation_id: string} */
+function seedSqliteMultipartTask(SQLiteConnection $db): array
+{
+    $taskId = (string) Str::uuid();
+    $sessionId = (string) Str::uuid();
+    $wsId = (string) Str::uuid();
+    $checksum = base64_encode(hash('sha256', 'x', binary: true));
+
+    $db->table('bh_tasks')->insert([
+        'id' => $taskId,
+        'consumer_key' => 'c1',
+        'consumer_ref' => 'ref-1',
+        'idempotency_key' => 'idem-1',
+        'operation_kind' => 'fetch_binary',
+        'namespace' => 'default',
+        'target_url' => 'https://cdn.example.test/doc.pdf',
+        'expected_filename' => 'doc.pdf',
+        'route_pool_key' => 'pool-alpha',
+        'allow_html' => 0,
+        'max_bytes' => 1024 * 1024,
+        'context_payload' => '{}',
+        'assigned_workstation_id' => $wsId,
+        'assigned_profile_name' => 'p01',
+        'status' => 'leased',
+        'attempts' => 1,
+        'lease_until' => now()->addMinute()->toIso8601String(),
+        'multipart_upload' => json_encode([
+            'session_id' => $sessionId,
+            'workstation' => $wsId,
+            'profile' => 'p01',
+            'attempt' => 1,
+            'bytes' => 128,
+            'sha256' => str_repeat('a', 64),
+            'checksums' => [$checksum],
+            'transfer_mode' => 'extension',
+            'filename' => 'doc.pdf',
+            'content_type' => 'application/pdf',
+            'key' => 'staging/key-1',
+            'upload_id' => 'up-1',
+            'expires_at' => time() + 300,
+        ], JSON_THROW_ON_ERROR),
+    ]);
+
+    return [
+        'task_id' => $taskId,
+        'session_id' => $sessionId,
+        'workstation_id' => $wsId,
+    ];
 }
 
 it('rejects insecure HTTP S3 multipart endpoints unless explicitly opted in for tests', function (): void {
@@ -154,60 +273,181 @@ it('binds Content-Length, ChecksumSHA256, and UNSIGNED-PAYLOAD into S3 presigned
         ->toThrow(DomainException::class);
 });
 
-it('rejects HTML challenge staging payloads in MultipartUploadService and aborts cleanly', function (): void {
-    Storage::fake('local');
+it('requests ListParts with MaxParts >= 64 to support up to 64 parts', function (): void {
+    $partData = str_repeat('B', 5);
+    $checksum = base64_encode(hash('sha256', $partData, binary: true));
+    $checksums = array_fill(0, 40, $checksum);
+    $parts = [];
+    foreach ($checksums as $index => $sum) {
+        $parts[] = [
+            'PartNumber' => $index + 1,
+            'Size' => 5,
+            'ETag' => '"etag-'.($index + 1).'"',
+            'ChecksumSHA256' => $sum,
+        ];
+    }
 
-    $db = Mockery::mock(ConnectionInterface::class);
-    $repo = makeTaskRepoForMultipart($db);
-    $mpStorage = Mockery::mock(MultipartArtifactStorage::class);
-    $validator = Mockery::mock(PayloadValidator::class);
+    $seenMaxParts = null;
+    $commands = [
+        new S3Exception('Not Found', new Command('HeadObject'), ['response' => new Psr7Response(404)]),
+        new Result(['Parts' => $parts, 'IsTruncated' => false]),
+        new Result(['ETag' => '"final-40"']),
+        new Result(['ETag' => '"final-40"', 'ContentLength' => 40 * 5]),
+    ];
 
-    $taskId = (string) Str::uuid();
-    $sessionId = (string) Str::uuid();
-    $wsId = (string) Str::uuid();
+    $handler = static function (Command $command) use (&$commands, &$seenMaxParts): Result {
+        if ($command->getName() === 'ListParts') {
+            $seenMaxParts = $command['MaxParts'] ?? null;
+        }
+        $next = array_shift($commands);
+        if ($next instanceof Throwable) {
+            throw $next;
+        }
 
-    $taskRow = new Task;
-    $taskRow->forceFill([
-        'id' => $taskId,
-        'status' => 'leased',
-        'assigned_workstation_id' => $wsId,
-        'assigned_profile_name' => 'p01',
-        'attempts' => 1,
-        'lease_until' => now()->addMinute(),
-        'max_bytes' => 1024 * 1024,
-        'allow_html' => false,
-        'expected_filename' => 'doc.pdf',
-        'multipart_upload' => [
-            'session_id' => $sessionId,
-            'workstation' => $wsId,
-            'profile' => 'p01',
-            'attempt' => 1,
-            'bytes' => 128,
-            'sha256' => str_repeat('a', 64),
-            'checksums' => [base64_encode(hash('sha256', 'x', binary: true))],
-            'transfer_mode' => 'extension',
-            'filename' => 'doc.pdf',
-            'content_type' => 'text/html',
-            'key' => 'staging/key-1',
-            'upload_id' => 'up-1',
-            'expires_at' => time() + 300,
-        ],
+        return $next;
+    };
+
+    $client = new S3Client([
+        'version' => 'latest',
+        'region' => 'us-east-1',
+        'endpoint' => 'https://s3.example.test',
+        'use_path_style_endpoint' => true,
+        'credentials' => ['key' => 'test-key', 'secret' => 'test-secret'],
+        'handler' => $handler,
     ]);
 
-    // Task::findById uses Eloquent on pgsql; test validator integration directly on MultipartUploadService
-    // when Task ownership/session validation runs cleanly via a test double or PG integration.
+    $flysystemAdapter = new FlysystemS3Adapter($client, 'artifacts');
+    $s3Adapter = new AwsS3V3Adapter(new Filesystem($flysystemAdapter), $flysystemAdapter, ['bucket' => 'artifacts', 'key' => 'k'], $client);
+    $factory = Mockery::mock(FilesystemFactory::class);
+    $factory->shouldReceive('disk')->with('s3')->andReturn($s3Adapter);
+
+    $storage = new S3MultipartArtifactStorage(
+        filesystems: $factory,
+        options: new MultipartOptions(enabled: true, uploadEndpoint: 'https://s3.example.test', disk: 's3', partSizeBytes: 5, maxBytes: 1024 * 1024),
+    );
+
+    $completed = $storage->completeStaging('staging/task-40/1/sess-40', 'up-40', 40 * 5, $checksums);
+
+    expect($seenMaxParts)->toBeGreaterThanOrEqual(64)
+        ->and($completed->etag)->toBe('"final-40"')
+        ->and($completed->sizeBytes)->toBe(200);
+});
+
+it('rejects HTML challenge staging payloads in MultipartUploadService::complete() and deletes staging cleanly', function (): void {
+    Storage::fake('local');
+    $db = makeSqliteTaskDb();
+    $ids = seedSqliteMultipartTask($db);
+
+    $repo = makeTaskRepoForMultipart($db);
+    $mpStorage = Mockery::mock(MultipartArtifactStorage::class);
+    $artifactStorage = Mockery::mock(ArtifactStorage::class);
+    $validator = new DefaultHtmlGuardValidator(new ConfigChallengeProfileProvider(new ChallengeProfilesOptions));
+
+    $completed = new CompletedMultipart('s3', 'staging/key-1', 'up-1', '"etag"', 128, '', [base64_encode(hash('sha256', 'x', binary: true))]);
+
     $mpStorage->shouldReceive('maxBytes')->andReturn(1024 * 1024);
-    $mpStorage->shouldReceive('partSizeBytes')->andReturn(8 * 1024 * 1024);
-    $service = new MultipartUploadService($repo, $mpStorage, $validator);
+    $mpStorage->shouldReceive('completeStaging')
+        ->once()
+        ->with('staging/key-1', 'up-1', 128, [base64_encode(hash('sha256', 'x', binary: true))])
+        ->andReturn($completed);
+    $mpStorage->shouldReceive('readPrefix')->once()->with($completed, 8192)->andReturn('<!DOCTYPE html><html><title>Just a moment...</title><body>Verify that you are human</body></html>');
+    $mpStorage->shouldReceive('deleteStaging')->once()->with('staging/key-1');
+    $mpStorage->shouldNotReceive('promoteStaged');
+    $artifactStorage->shouldNotReceive('cleanupStaged');
 
-    expect($service->partCount(1))->toBe(1)
-        ->and($service->partCount(8 * 1024 * 1024 + 1))->toBe(2);
+    $service = new MultipartUploadService($repo, $mpStorage, $validator, $artifactStorage);
+    $result = $service->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
 
-    $staged = new StagedArtifact('k', str_repeat('a', 64), 128, 'f.pdf', 'application/pdf');
-    $stored = new StoredArtifact('ref', 'f.pdf', 'application/pdf', 128, str_repeat('a', 64), 'pdf');
-    $invalid = PayloadValidationResult::rejected('challenge_or_html_payload', 'Rejected HTML');
+    expect($result['outcome'])->toBe('validation_failed')
+        ->and($result['validation']?->valid)->toBeFalse()
+        ->and($result['validation']?->errorCode)->toBe('challenge_or_html_payload');
+});
 
-    expect($staged->sizeBytes)->toBe(128)
-        ->and($stored->detectedExtension)->toBe('pdf')
-        ->and($invalid->valid)->toBeFalse();
+it('runs try/finally cleanupStaged and deletes staging when markUploaded throws or is superseded', function (): void {
+    Storage::fake('local');
+    $db = makeSqliteTaskDb();
+    $ids = seedSqliteMultipartTask($db);
+
+    $staged = new StagedArtifact('committed/key-1', str_repeat('a', 64), 128, 'doc.pdf', 'application/pdf');
+    $completed = new CompletedMultipart('s3', 'staging/key-1', 'up-1', '"etag"', 128, '', [base64_encode(hash('sha256', 'x', binary: true))]);
+
+    // Case 1: markUploaded throws inside lockBeforeTask -> finally MUST cleanupStaged($staged) and deleteStaging($completed->key)
+    $throwingObserver = new class implements TaskLifecycleObserver
+    {
+        public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void
+        {
+            throw new RuntimeException('Simulated DB lock timeout');
+        }
+
+        public function onUploaded(Task $task, StoredArtifact $artifact): void {}
+
+        public function onFailed(Task $task, string $errorCode, ?string $detail): void {}
+
+        public function onConsumed(Task $task): void {}
+    };
+
+    $mpThrow = Mockery::mock(MultipartArtifactStorage::class);
+    $mpThrow->shouldReceive('maxBytes')->andReturn(1024 * 1024);
+    $mpThrow->shouldReceive('completeStaging')->once()->andReturn($completed);
+    $mpThrow->shouldReceive('readPrefix')->once()->andReturn('%PDF-1.7 body');
+    $mpThrow->shouldReceive('promoteStaged')->once()->andReturn($staged);
+    $mpThrow->shouldReceive('deleteStaging')->once()->with('committed/key-1');
+    $mpThrow->shouldReceive('deleteStaging')->once()->with('staging/key-1');
+
+    $artifactThrow = Mockery::mock(ArtifactStorage::class);
+    $artifactThrow->shouldReceive('cleanupStaged')->once()->with($staged);
+
+    $validator = Mockery::mock(PayloadValidator::class);
+    $validator->shouldReceive('validate')->andReturn(PayloadValidationResult::ok());
+
+    $serviceThrow = new MultipartUploadService(
+        makeTaskRepoForMultipart($db, $artifactThrow, $throwingObserver),
+        $mpThrow,
+        $validator,
+        $artifactThrow,
+    );
+
+    expect(fn () => $serviceThrow->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024))
+        ->toThrow(RuntimeException::class, 'Simulated DB lock timeout');
+
+    // Case 2: lease is superseded while promoting -> markUploaded returns lease_superseded -> cleanupStaged($staged) + deleteStaging($completed->key)
+    $supersedingObserver = new class($db, $ids['task_id']) implements TaskLifecycleObserver
+    {
+        public function __construct(
+            private SQLiteConnection $db,
+            private string $taskId,
+        ) {}
+
+        public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void
+        {
+            $this->db->table('bh_tasks')->where('id', $this->taskId)->update(['attempts' => 2]);
+        }
+
+        public function onUploaded(Task $task, StoredArtifact $artifact): void {}
+
+        public function onFailed(Task $task, string $errorCode, ?string $detail): void {}
+
+        public function onConsumed(Task $task): void {}
+    };
+
+    $mpSuperseded = Mockery::mock(MultipartArtifactStorage::class);
+    $mpSuperseded->shouldReceive('maxBytes')->andReturn(1024 * 1024);
+    $mpSuperseded->shouldReceive('completeStaging')->once()->andReturn($completed);
+    $mpSuperseded->shouldReceive('readPrefix')->once()->andReturn('%PDF-1.7 body');
+    $mpSuperseded->shouldReceive('promoteStaged')->once()->andReturn($staged);
+    $mpSuperseded->shouldReceive('deleteStaging')->once()->with('committed/key-1');
+    $mpSuperseded->shouldReceive('deleteStaging')->once()->with('staging/key-1');
+
+    $artifactSuperseded = Mockery::mock(ArtifactStorage::class);
+    $artifactSuperseded->shouldReceive('cleanupStaged')->once()->with($staged);
+
+    $serviceSuperseded = new MultipartUploadService(
+        makeTaskRepoForMultipart($db, $artifactSuperseded, $supersedingObserver),
+        $mpSuperseded,
+        $validator,
+        $artifactSuperseded,
+    );
+
+    $supersededResult = $serviceSuperseded->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
+    expect($supersededResult['outcome'])->toBe('lease_superseded');
 });

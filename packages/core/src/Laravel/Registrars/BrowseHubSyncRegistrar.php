@@ -131,6 +131,7 @@ final class BrowseHubSyncRegistrar implements PackageRegistrar
             $app->make(TaskRepository::class),
             $app->make(MultipartArtifactStorage::class),
             $app->make(PayloadValidator::class),
+            $app->make(ArtifactStorage::class),
         ));
 
         $app->bind(WorkstationSyncService::class, static fn (Application $app): WorkstationSyncService => new WorkstationSyncService(
