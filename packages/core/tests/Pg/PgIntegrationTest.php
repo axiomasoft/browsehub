@@ -10,6 +10,7 @@ use BrowseHub\Core\Tests\Support\PgTestCase;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
 use BrowseHub\Domain\Enums\OperationKind;
 use BrowseHub\Domain\Enums\TaskStatus;
+use BrowseHub\Domain\Enums\TransferMode;
 use BrowseHub\Errors\BrowseHubErrorCode;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
@@ -44,21 +45,21 @@ it('enforces idempotent TaskQueueService enqueue while active and creates fresh 
         consumerKey: 'consumer-alpha',
         consumerRef: 'job-101',
         idempotencyKey: 'doc-key-1',
-        operationKind: OperationKind::Fetch,
-        namespace: 'default',
+        operationKind: OperationKind::FetchBinary,
         targetUrl: 'https://cdn.example.test/files/report.pdf',
+        routePoolKey: 'pool-alpha',
+        namespace: 'default',
         refererUrl: 'https://cdn.example.test/portal',
         allowedRedirectHosts: ['cdn.example.test'],
         expectedFilename: 'report.pdf',
-        routePoolKey: 'pool-alpha',
         challengeProfileKey: null,
         allowHtml: false,
         maxBytes: 1024 * 1024,
         contextPayload: ['source' => 'unit-test'],
     );
 
-    $first = $queue->enqueue($req);
-    $second = $queue->enqueue($req);
+    $first = $this->db->transaction(static fn () => $queue->enqueue($req));
+    $second = $this->db->transaction(static fn () => $queue->enqueue($req));
 
     expect($first->created)->toBeTrue()
         ->and($second->created)->toBeFalse()
@@ -66,7 +67,7 @@ it('enforces idempotent TaskQueueService enqueue while active and creates fresh 
 
     $this->db->table('bh_tasks')->where('id', $first->task->id)->update(['status' => TaskStatus::Failed->value]);
 
-    $third = $queue->enqueue($req);
+    $third = $this->db->transaction(static fn () => $queue->enqueue($req));
     expect($third->created)->toBeTrue()
         ->and($third->task->id)->not->toBe($first->task->id);
 });
@@ -74,9 +75,14 @@ it('enforces idempotent TaskQueueService enqueue while active and creates fresh 
 it('scans past TaskLeaseGate-filtered rows inside the CTE without FIFO head-of-line starvation', function (): void {
     $gate = new class implements TaskLeaseGate
     {
-        public function applyClaimFilter(Builder $query, string $workstationId, string $profileName, ?string $bindingNamespace): void
+        public function applyClaimFilter(Builder $query, string $tasksAlias): void
         {
-            $query->where('t.consumer_ref', '!=', 'blocked-top');
+            $query->where($tasksAlias.'.consumer_ref', '!=', 'blocked-top');
+        }
+
+        public function isClaimableLocked(Task $task): bool
+        {
+            return true;
         }
     };
     $this->app->instance(TaskLeaseGate::class, $gate);
@@ -85,14 +91,32 @@ it('scans past TaskLeaseGate-filtered rows inside the CTE without FIFO head-of-l
     $sync = app(WorkstationSyncService::class);
     $ws = $sync->registerWorkstation('ws-gate', 'pool-alpha');
 
-    $blockedId = $queue->enqueue(new EnqueueTaskRequest('c1', 'blocked-top', 'k1', OperationKind::Fetch, 'default', 'https://cdn.example.test/1.pdf', null, null, null, 'pool-alpha'))->task->id;
-    $eligibleId = $queue->enqueue(new EnqueueTaskRequest('c1', 'eligible-next', 'k2', OperationKind::Fetch, 'default', 'https://cdn.example.test/2.pdf', null, null, null, 'pool-alpha'))->task->id;
+    [$blockedId, $eligibleId] = $this->db->transaction(static fn (): array => [
+        $queue->enqueue(new EnqueueTaskRequest(
+            consumerKey: 'c1',
+            consumerRef: 'blocked-top',
+            idempotencyKey: 'k1',
+            operationKind: OperationKind::FetchBinary,
+            targetUrl: 'https://cdn.example.test/1.pdf',
+            routePoolKey: 'pool-alpha',
+            namespace: 'default',
+        ))->task->id,
+        $queue->enqueue(new EnqueueTaskRequest(
+            consumerKey: 'c1',
+            consumerRef: 'eligible-next',
+            idempotencyKey: 'k2',
+            operationKind: OperationKind::FetchBinary,
+            targetUrl: 'https://cdn.example.test/2.pdf',
+            routePoolKey: 'pool-alpha',
+            namespace: 'default',
+        ))->task->id,
+    ]);
 
     $claimed = app(TaskRepository::class)->claimNext(
         workstationId: $ws['workstation_id'],
         profileName: 'p01',
         poolKeys: ['pool-alpha'],
-        allowedOperations: [OperationKind::Fetch->value],
+        allowedOperations: [OperationKind::FetchBinary->value],
         bindingNamespace: 'default',
         leaseSeconds: 120,
     );
@@ -134,7 +158,9 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         'Authorization' => 'Bearer '.$token,
     ])->getJson('/api/browsehub/v1/config')->assertStatus(200);
 
-    $desiredGen = (string) $cfgRes->json('profiles.0.desired_generation');
+    $p01Profile = collect($cfgRes->json('profiles'))->firstWhere('profile_name', 'p01');
+    expect($p01Profile)->toBeArray();
+    $desiredGen = (string) ($p01Profile['desired_generation'] ?? '');
     expect($desiredGen)->toStartWith('b1:r2:e3:c4');
 
     $this->withHeaders([
@@ -152,21 +178,21 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
     ])->assertStatus(200)->assertJsonPath('updated', 1);
 
     // Enqueue task -> lease via Centrifugo RPC browsehub:next
-    $task = app(TaskQueueService::class)->enqueue(new EnqueueTaskRequest(
+    $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(new EnqueueTaskRequest(
         consumerKey: 'consumer-http',
         consumerRef: 'doc-77',
         idempotencyKey: 'k-77',
-        operationKind: OperationKind::Fetch,
-        namespace: 'default',
+        operationKind: OperationKind::FetchBinary,
         targetUrl: 'https://cdn.example.test/doc.pdf',
-        refererUrl: null,
-        allowedRedirectHosts: null,
-        expectedFilename: 'doc.pdf',
         routePoolKey: 'pool-alpha',
+        namespace: 'default',
+        refererUrl: null,
+        allowedRedirectHosts: [],
+        expectedFilename: 'doc.pdf',
         challengeProfileKey: null,
         allowHtml: false,
         maxBytes: 100,
-    ))->task;
+    ))->task);
 
     $rpcNext = $this->withHeaders([
         'Accept' => 'application/json',
@@ -182,10 +208,10 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         ],
     ])->assertStatus(200)
         ->assertJsonPath('result.data.status', 200)
-        ->assertJsonPath('result.data.body.task_id', $task->id)
-        ->assertJsonPath('result.data.body.lease_attempt', 1);
+        ->assertJsonPath('result.data.body.task.id', $task->id)
+        ->assertJsonPath('result.data.body.task.lease_attempt', 1);
 
-    expect($rpcNext->json('result.data.body.allowed_redirect_hosts'))->toContain('cdn.example.test');
+    expect($rpcNext->json('result.data.body.task.allowed_redirect_hosts'))->toContain('cdn.example.test');
 
     // Heartbeat attempt=1
     $this->withHeaders([
@@ -205,7 +231,7 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         'HTTP_AUTHORIZATION' => 'Bearer '.$token,
         'CONTENT_TYPE' => 'application/octet-stream',
         'HTTP_X_CONTENT_SHA256' => hash('sha256', '%PDF-1.4 ok'),
-        'HTTP_X_TRANSFER_MODE' => 'extension',
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
         'HTTP_X_PROFILE_NAME' => 'p01',
         'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
     ], '%PDF-1.4 ok')->assertStatus(411);
@@ -218,7 +244,7 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         'CONTENT_TYPE' => 'application/octet-stream',
         'CONTENT_LENGTH' => (string) strlen($over),
         'HTTP_X_CONTENT_SHA256' => hash('sha256', $over),
-        'HTTP_X_TRANSFER_MODE' => 'extension',
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
         'HTTP_X_PROFILE_NAME' => 'p01',
         'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
     ], $over)->assertStatus(413)->assertJsonPath('code', BrowseHubErrorCode::PayloadTooLarge->wireCode());
@@ -231,7 +257,7 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         'CONTENT_TYPE' => 'application/octet-stream',
         'CONTENT_LENGTH' => (string) strlen($pdf),
         'HTTP_X_CONTENT_SHA256' => str_repeat('0', 64),
-        'HTTP_X_TRANSFER_MODE' => 'extension',
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
         'HTTP_X_PROFILE_NAME' => 'p01',
         'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
     ], $pdf)->assertStatus(422)->assertJsonPath('code', BrowseHubErrorCode::Sha256Mismatch->wireCode());
@@ -243,10 +269,10 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         'CONTENT_TYPE' => 'application/octet-stream',
         'CONTENT_LENGTH' => (string) strlen($pdf),
         'HTTP_X_CONTENT_SHA256' => hash('sha256', $pdf),
-        'HTTP_X_TRANSFER_MODE' => 'extension',
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
         'HTTP_X_PROFILE_NAME' => 'p01',
         'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
-        'HTTP_X_ARTIFACT_FILENAME' => 'doc.pdf',
+        'HTTP_X_FILENAME_BASE64' => base64_encode('doc.pdf'),
     ], $pdf)->assertStatus(200);
 
     $artifactRef = (string) $okUpload->json('artifact_ref');

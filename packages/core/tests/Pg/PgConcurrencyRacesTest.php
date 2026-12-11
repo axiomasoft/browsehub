@@ -10,8 +10,7 @@ use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\Support\PgTestCase;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
 use BrowseHub\Domain\Dto\StagedArtifact;
-use BrowseHub\Domain\Dto\TaskCompletionEvent;
-use BrowseHub\Domain\Dto\TaskFailureEvent;
+use BrowseHub\Domain\Dto\StoredArtifact;
 use BrowseHub\Domain\Enums\OperationKind;
 use BrowseHub\Domain\Enums\TaskStatus;
 use BrowseHub\Domain\Enums\TransferMode;
@@ -63,29 +62,37 @@ it('race (b): fences stale lease attempt on upload vs expired lease reclaim', fu
     $ws1 = $sync->registerWorkstation('ws-1', 'pool-alpha');
     $ws2 = $sync->registerWorkstation('ws-2', 'pool-alpha');
 
-    $taskId = $queue->enqueue(new EnqueueTaskRequest('c1', 'race-b', 'kb', OperationKind::Fetch, 'default', 'https://cdn.example.test/b.pdf', null, null, null, 'pool-alpha'))->task->id;
+    $taskId = $this->db->transaction(static fn (): string => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'c1',
+        consumerRef: 'race-b',
+        idempotencyKey: 'kb',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/b.pdf',
+        routePoolKey: 'pool-alpha',
+        namespace: 'default',
+    ))->task->id);
 
-    $claim1 = $repo->claimNext($ws1['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::Fetch->value], null, 120);
+    $claim1 = $repo->claimNext($ws1['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
     expect($claim1?->attempts)->toBe(1);
 
-    // Expire attempt 1 so ws2 can reclaim -> attempt 2
+    // Expire attempt 1 past lease_grace_seconds so ws2 can reclaim -> attempt 2
     $this->db->table('bh_tasks')->where('id', $taskId)->update([
-        'lease_until' => $this->db->raw("clock_timestamp() - interval '5 seconds'"),
+        'lease_until' => $this->db->raw("clock_timestamp() - interval '60 seconds'"),
     ]);
 
-    $claim2 = $repo->claimNext($ws2['workstation_id'], 'p02', ['pool-alpha'], [OperationKind::Fetch->value], null, 120);
+    $claim2 = $repo->claimNext($ws2['workstation_id'], 'p02', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
     expect($claim2?->attempts)->toBe(2);
 
     // Worker 1 late upload with attempt=1 must be rejected as lease_superseded (I2)
     $staged = new StagedArtifact('bh-pg-tests/tmp/race-b.bin', hash('sha256', '%PDF'), 4, 'b.pdf', 'application/pdf');
     $ownership = $repo->checkUploadOwnership($taskId, $ws1['workstation_id'], 'p01', 1);
-    $uploaded = $repo->markUploaded($taskId, $ws1['workstation_id'], 'p01', 1, $staged, TransferMode::Extension->value, false);
+    $uploaded = $repo->markUploaded($taskId, $ws1['workstation_id'], 'p01', 1, $staged, TransferMode::BrowserDownload->value, false);
 
     expect($ownership['outcome'])->toBe('forbidden')
         ->and($uploaded['outcome'])->toBe('forbidden');
 
     // Attempt 2 on ws2 with attempt=1 fails cleanly with lease_superseded
-    $staleWs2 = $repo->markUploaded($taskId, $ws2['workstation_id'], 'p02', 1, $staged, TransferMode::Extension->value, false);
+    $staleWs2 = $repo->markUploaded($taskId, $ws2['workstation_id'], 'p02', 1, $staged, TransferMode::BrowserDownload->value, false);
     expect($staleWs2['outcome'])->toBe('lease_superseded');
 
     $fresh = Task::on('pgsql')->find($taskId);
@@ -105,17 +112,19 @@ it('race (c): prevents AB-BA deadlock using I1 lockBeforeTask owner -> task orde
             private string $ownerId,
         ) {}
 
-        public function lockBeforeTask(Task $task): void
+        public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void
         {
             $this->db->selectOne('SELECT id FROM bh_test_owners WHERE id = ? FOR UPDATE', [$this->ownerId]);
         }
 
-        public function onUploaded(TaskCompletionEvent $event): void
+        public function onUploaded(Task $task, StoredArtifact $artifact): void
         {
             $this->db->table('bh_test_owners')->where('id', $this->ownerId)->increment('touch_count');
         }
 
-        public function onFailed(TaskFailureEvent $event): void {}
+        public function onFailed(Task $task, string $errorCode, ?string $detail): void {}
+
+        public function onConsumed(Task $task): void {}
     };
     $this->app->instance(TaskLifecycleObserver::class, $observer);
 
@@ -124,8 +133,16 @@ it('race (c): prevents AB-BA deadlock using I1 lockBeforeTask owner -> task orde
     $repo = app(TaskRepository::class);
     $ws = $sync->registerWorkstation('ws-race-c', 'pool-alpha');
 
-    $taskId = $queue->enqueue(new EnqueueTaskRequest('c1', 'race-c', 'kc', OperationKind::Fetch, 'default', 'https://cdn.example.test/c.pdf', null, null, null, 'pool-alpha'))->task->id;
-    $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::Fetch->value], null, 120);
+    $taskId = $this->db->transaction(static fn (): string => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'c1',
+        consumerRef: 'race-c',
+        idempotencyKey: 'kc',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/c.pdf',
+        routePoolKey: 'pool-alpha',
+        namespace: 'default',
+    ))->task->id);
+    $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
 
     // Competing session locks owner first then task, matching I1 order
     $barrier = $this->connectionPdo('race-c-barrier');
@@ -158,8 +175,26 @@ it('race (d): claims distinct tasks across two concurrent FOR UPDATE OF t SKIP L
     $ws1 = $sync->registerWorkstation('ws-d1', 'pool-alpha');
     $ws2 = $sync->registerWorkstation('ws-d2', 'pool-alpha');
 
-    $t1 = $queue->enqueue(new EnqueueTaskRequest('c1', 'd1', 'kd1', OperationKind::Fetch, 'default', 'https://cdn.example.test/d1.pdf', null, null, null, 'pool-alpha'))->task->id;
-    $t2 = $queue->enqueue(new EnqueueTaskRequest('c1', 'd2', 'kd2', OperationKind::Fetch, 'default', 'https://cdn.example.test/d2.pdf', null, null, null, 'pool-alpha'))->task->id;
+    [$t1, $t2] = $this->db->transaction(static fn (): array => [
+        $queue->enqueue(new EnqueueTaskRequest(
+            consumerKey: 'c1',
+            consumerRef: 'd1',
+            idempotencyKey: 'kd1',
+            operationKind: OperationKind::FetchBinary,
+            targetUrl: 'https://cdn.example.test/d1.pdf',
+            routePoolKey: 'pool-alpha',
+            namespace: 'default',
+        ))->task->id,
+        $queue->enqueue(new EnqueueTaskRequest(
+            consumerKey: 'c1',
+            consumerRef: 'd2',
+            idempotencyKey: 'kd2',
+            operationKind: OperationKind::FetchBinary,
+            targetUrl: 'https://cdn.example.test/d2.pdf',
+            routePoolKey: 'pool-alpha',
+            namespace: 'default',
+        ))->task->id,
+    ]);
 
     $w1 = runPgRaceWorker($this, ['mode' => 'claim_next', 'app' => 'race-d1', 'pool' => 'pool-alpha', 'ws' => $ws1['workstation_id'], 'profile' => 'p01']);
     $w2 = runPgRaceWorker($this, ['mode' => 'claim_next', 'app' => 'race-d2', 'pool' => 'pool-alpha', 'ws' => $ws2['workstation_id'], 'profile' => 'p02']);
@@ -210,26 +245,31 @@ it('race (f): transitions exhausted leases atomically without corrupting renewLe
     $repo = app(TaskRepository::class);
 
     $ws = $sync->registerWorkstation('ws-race-f', 'pool-alpha');
-    $task = $queue->enqueue(new EnqueueTaskRequest(
-        'c1', 'race-f', 'kf', OperationKind::Fetch, 'default',
-        'https://cdn.example.test/f.pdf', null, null, null, 'pool-alpha',
+    $task = $this->db->transaction(static fn () => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'c1',
+        consumerRef: 'race-f',
+        idempotencyKey: 'kf',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/f.pdf',
+        routePoolKey: 'pool-alpha',
+        namespace: 'default',
         contextPayload: ['max_attempts' => 1],
-    ))->task;
+    ))->task);
 
-    $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::Fetch->value], null, 120);
+    $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
     $this->db->table('bh_tasks')->where('id', $task->id)->update([
-        'lease_until' => $this->db->raw("clock_timestamp() - interval '5 seconds'"),
+        'lease_until' => $this->db->raw("clock_timestamp() - interval '60 seconds'"),
     ]);
 
     $expired = $repo->expireExhaustedLeases(['pool-alpha']);
     expect($expired)->toBe(1);
 
-    $renew = $repo->renewLease($task->id, $ws['workstation_id'], 'p01', 1, 120);
+    $renew = $repo->renewLease($task->id, $ws['workstation_id'], 'p01', 1, 120, null);
     expect($renew['outcome'])->toBe('lease_superseded');
 
     $final = Task::on('pgsql')->find($task->id);
     expect($final?->status)->toBe(TaskStatus::Failed)
-        ->and($final?->error_code)->toBe('lease_exhausted');
+        ->and($final?->error_code)->toBe('lease_attempts_exhausted');
 });
 
 it('race (g): preserves monotonic b:r:e:c tuples when /ack races with desired_generation bump', function (): void {
@@ -237,15 +277,25 @@ it('race (g): preserves monotonic b:r:e:c tuples when /ack races with desired_ge
     $ws = $sync->registerWorkstation('ws-race-g', 'pool-alpha');
     $sync->bindProfile($ws['workstation_id'], 'p01', 'route-a'); // b1:r2:e3:c4
 
-    // Simulate binding revision bump while worker still acks older b1:r2:e3:c4
-    $sync->setProfileDriverKind($ws['workstation_id'], 'chromium_cdp', 'p01'); // bumps to b2:r2:e3:c4
-    $sync->recordAckBatch($ws['workstation_id'], [[
+    $initialAck = $sync->recordAckBatch($ws['workstation_id'], [[
         'profile_name' => 'p01',
         'route_ref' => 'route-a',
         'desired_generation' => 'b1:r2:e3:c4',
         'applied_generation' => 'b1:r2:e3:c4',
         'apply_status' => 'applied',
     ]]);
+    expect($initialAck['updated'])->toBe(1);
+
+    // Simulate binding revision bump while worker still acks older b1:r2:e3:c4
+    $sync->setProfileDriverKind($ws['workstation_id'], 'chromium_cdp', 'p01'); // bumps to b2:r2:e3:c4
+    $staleAck = $sync->recordAckBatch($ws['workstation_id'], [[
+        'profile_name' => 'p01',
+        'route_ref' => 'route-a',
+        'desired_generation' => 'b1:r2:e3:c4',
+        'applied_generation' => 'b1:r2:e3:c4',
+        'apply_status' => 'applied',
+    ]]);
+    expect($staleAck['updated'])->toBe(0);
 
     $row = $this->db->table('bh_profile_bindings')
         ->where('workstation_id', $ws['workstation_id'])
@@ -255,6 +305,33 @@ it('race (g): preserves monotonic b:r:e:c tuples when /ack races with desired_ge
     expect($row?->desired_generation)->toBe('b2:r2:e3:c4')
         ->and($row?->apply_status)->toBe('pending_sync')
         ->and($row?->applied_generation)->toBe('b1:r2:e3:c4');
+
+    // Once b2 is applied, a lower applied_generation cannot regress applied_generation.
+    $appliedB2 = $sync->recordAckBatch($ws['workstation_id'], [[
+        'profile_name' => 'p01',
+        'route_ref' => 'route-a',
+        'desired_generation' => 'b2:r2:e3:c4',
+        'applied_generation' => 'b2:r2:e3:c4',
+        'apply_status' => 'applied',
+    ]]);
+    expect($appliedB2['updated'])->toBe(1);
+
+    $regressingAck = $sync->recordAckBatch($ws['workstation_id'], [[
+        'profile_name' => 'p01',
+        'route_ref' => 'route-a',
+        'desired_generation' => 'b2:r2:e3:c4',
+        'applied_generation' => 'b1:r2:e3:c4',
+        'apply_status' => 'applied',
+    ]]);
+    expect($regressingAck['updated'])->toBe(0);
+
+    $after = $this->db->table('bh_profile_bindings')
+        ->where('workstation_id', $ws['workstation_id'])
+        ->where('profile_name', 'p01')
+        ->first();
+
+    expect($after?->applied_generation)->toBe('b2:r2:e3:c4')
+        ->and($after?->apply_status)->toBe('applied');
 });
 
 it('race (h): keeps ControlOutbox dual-namespace writes inside transaction and invisible before commit', function (): void {
