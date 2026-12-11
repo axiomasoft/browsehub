@@ -1,5 +1,6 @@
 [workspace]
 members = [
     "crates/browsehub-core",
+    "crates/browsehub-worker",
 ]
 resolver = "3"

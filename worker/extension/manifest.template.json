@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "{{APP_NAME}}",
+  "version": "{{VERSION}}",
+  "key": "{{PUBLIC_KEY}}",
+  "permissions": [
+    "nativeMessaging",
+    "alarms",
+    "tabs",
+    "storage",
+    "activeTab",
+    "scripting",
+    "proxy",
+    "webRequest",
+    "webRequestAuthProvider",
+    "offscreen",
+    "declarativeNetRequest",
+    "downloads",
+    "cookies"
+  ],
+  "host_permissions": {{HOST_PERMISSIONS_JSON}},
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_title": "{{APP_NAME}}"}
+}
