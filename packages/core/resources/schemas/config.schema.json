@@ -1,0 +1,255 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "axiomasoft/browsehub-core configuration",
+    "type": "object",
+    "properties": {
+        "browsehub": {
+            "type": "object",
+            "properties": {
+                "centrifugo": {
+                    "type": "object",
+                    "properties": {
+                        "channel_namespaces": {
+                            "type": "array"
+                        },
+                        "expected_partitions": {
+                            "type": [
+                                "string",
+                                "integer",
+                                "number",
+                                "boolean",
+                                "null"
+                            ],
+                            "default": null
+                        },
+                        "outbox_channel": {
+                            "type": "string",
+                            "default": "browsehub_control_outbox"
+                        },
+                        "partitions": {
+                            "type": "integer",
+                            "default": 1
+                        },
+                        "proxy_token": {
+                            "type": "string",
+                            "default": ""
+                        },
+                        "push_enabled": {
+                            "type": "boolean",
+                            "default": false
+                        },
+                        "rpc_rate_limit_per_minute": {
+                            "type": "integer",
+                            "default": 240
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "challenge_profiles": {
+                    "type": [
+                        "array",
+                        "object"
+                    ]
+                },
+                "connection": {
+                    "type": [
+                        "string",
+                        "integer",
+                        "number",
+                        "boolean",
+                        "null"
+                    ],
+                    "default": null
+                },
+                "locks": {
+                    "type": "object",
+                    "properties": {
+                        "lock_timeout": {
+                            "type": "string",
+                            "default": "2s"
+                        },
+                        "statement_timeout": {
+                            "type": "string",
+                            "default": "10s"
+                        },
+                        "upload_prefix": {
+                            "type": "string",
+                            "default": "browsehub.task_upload:"
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "proxy_mode": {
+                    "type": "string",
+                    "default": "direct"
+                },
+                "routes": {
+                    "type": "object",
+                    "properties": {
+                        "centrifugo_rate_limit_per_minute": {
+                            "type": "integer",
+                            "default": 2400
+                        },
+                        "middleware": {
+                            "type": [
+                                "array",
+                                "object"
+                            ]
+                        },
+                        "prefix": {
+                            "type": "string",
+                            "default": "api/browsehub/v1"
+                        },
+                        "rate_limit_per_minute": {
+                            "type": "integer",
+                            "default": 240
+                        },
+                        "upload_rate_limit_per_minute": {
+                            "type": "integer",
+                            "default": 120
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "s3_multipart": {
+                    "type": "object",
+                    "properties": {
+                        "disk": {
+                            "type": [
+                                "string",
+                                "integer",
+                                "number",
+                                "boolean",
+                                "null"
+                            ],
+                            "default": null
+                        },
+                        "enabled": {
+                            "type": "boolean",
+                            "default": false
+                        },
+                        "max_bytes": {
+                            "type": "integer",
+                            "default": 268435456
+                        },
+                        "part_size_bytes": {
+                            "type": "integer",
+                            "default": 8388608
+                        },
+                        "staging_prefix": {
+                            "type": "string",
+                            "default": "staging"
+                        },
+                        "upload_endpoint": {
+                            "type": [
+                                "string",
+                                "integer",
+                                "number",
+                                "boolean",
+                                "null"
+                            ],
+                            "default": null
+                        },
+                        "upload_ttl_seconds": {
+                            "type": "integer",
+                            "default": 600
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "schema": {
+                    "type": [
+                        "string",
+                        "integer",
+                        "number",
+                        "boolean",
+                        "null"
+                    ],
+                    "default": null
+                },
+                "static_proxy": {
+                    "type": "object",
+                    "properties": {
+                        "enforce_unique_route_per_workstation": {
+                            "type": "boolean",
+                            "default": true
+                        },
+                        "pools": {
+                            "type": [
+                                "array",
+                                "object"
+                            ]
+                        },
+                        "routes": {
+                            "type": [
+                                "array",
+                                "object"
+                            ]
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "storage": {
+                    "type": "object",
+                    "properties": {
+                        "disk": {
+                            "type": "string",
+                            "default": "local"
+                        },
+                        "prefix": {
+                            "type": "string",
+                            "default": "browsehub-artifacts"
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "table_prefix": {
+                    "type": "string",
+                    "default": "bh_"
+                },
+                "tasks": {
+                    "type": "object",
+                    "properties": {
+                        "allow_private_targets": {
+                            "type": "boolean",
+                            "default": false
+                        },
+                        "allowed_hosts": {
+                            "type": [
+                                "array",
+                                "object"
+                            ]
+                        },
+                        "claim_retries": {
+                            "type": "integer",
+                            "default": 3
+                        },
+                        "default_lease_seconds": {
+                            "type": "integer",
+                            "default": 180
+                        },
+                        "default_max_bytes": {
+                            "type": "integer",
+                            "default": 268435456
+                        },
+                        "lease_grace_seconds": {
+                            "type": "integer",
+                            "default": 30
+                        },
+                        "max_attempts": {
+                            "type": "integer",
+                            "default": 3
+                        },
+                        "max_lease_seconds": {
+                            "type": "integer",
+                            "default": 600
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            "additionalProperties": false
+        }
+    },
+    "additionalProperties": false
+}

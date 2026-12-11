@@ -1,0 +1,49 @@
+{
+    "name": "axiomasoft/browsehub-proxyma-bridge",
+    "description": "BrowseHub Proxyma bridge — catalog route adapter, reentrant auth runner contract, after-commit mutation listeners, and optional Filament catalog extension.",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.4 <8.7",
+        "axiomasoft/browsehub-core": "self.version",
+        "axiomasoft/packman": "^0.1.2",
+        "axiomasoft/packman-plugins": "^0.1.2",
+        "axiomasoft/proxyma-core": "^1.1",
+        "illuminate/contracts": "^13.0",
+        "illuminate/database": "^13.0",
+        "illuminate/events": "^13.0",
+        "illuminate/support": "^13.0",
+        "psr/log": "^3.0"
+    },
+    "suggest": {
+        "axiomasoft/proxyma-filament": "Optional Filament catalog extension for Proxyma route and endpoint screens."
+    },
+    "conflict": {
+        "axiomasoft/proxyma-core": "<1.1.0 || >=2.0.0",
+        "axiomasoft/proxyma-filament": "<1.1.0 || >=2.0.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "BrowseHub\\ProxymaBridge\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "BrowseHub\\ProxymaBridge\\BrowseHubProxymaBridgeServiceProvider"
+            ]
+        },
+        "packman": {
+            "schema-version": 1,
+            "package-type": "integration",
+            "stability": "alpha",
+            "error-prefix": "browsehub",
+            "owns": [
+                "Contracts",
+                "Filament",
+                "Plugins",
+                "Registrars"
+            ]
+        }
+    }
+}

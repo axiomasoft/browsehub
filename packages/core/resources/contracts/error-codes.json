@@ -1,0 +1,138 @@
+{
+    "schema": "packman-error-codes/1",
+    "package": "axiomasoft/browsehub-core",
+    "codes": [
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "ChallengeBlocked",
+            "code": "browsehub.challenge_blocked",
+            "type": "urn:packman:problem:browsehub.challenge_blocked",
+            "status": 422,
+            "title": "Target blocked by challenge gate",
+            "retryable": true,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "ChallengeOrHtmlPayload",
+            "code": "browsehub.challenge_or_html_payload",
+            "type": "urn:packman:problem:browsehub.challenge_or_html_payload",
+            "status": 422,
+            "title": "Unexpected HTML or challenge payload rejected",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "LeaseSuperseded",
+            "code": "browsehub.lease_superseded",
+            "type": "urn:packman:problem:browsehub.lease_superseded",
+            "status": 409,
+            "title": "Task lease superseded or inactive",
+            "retryable": false,
+            "category": "conflict"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "PayloadTooLarge",
+            "code": "browsehub.payload_too_large",
+            "type": "urn:packman:problem:browsehub.payload_too_large",
+            "status": 413,
+            "title": "Payload exceeds task max_bytes limit",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "ProtocolUnsupported",
+            "code": "browsehub.protocol_unsupported",
+            "type": "urn:packman:problem:browsehub.protocol_unsupported",
+            "status": 426,
+            "title": "Unsupported BrowseHub protocol version",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "SecretMissing",
+            "code": "browsehub.secret_missing",
+            "type": "urn:packman:problem:browsehub.secret_missing",
+            "status": 503,
+            "title": "Proxy credential secret missing",
+            "retryable": false,
+            "category": "unavailable"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "SecretUnavailable",
+            "code": "browsehub.secret_unavailable",
+            "type": "urn:packman:problem:browsehub.secret_unavailable",
+            "status": 503,
+            "title": "Proxy credential secret store unavailable",
+            "retryable": true,
+            "category": "unavailable"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "Sha256Mismatch",
+            "code": "browsehub.sha256_mismatch",
+            "type": "urn:packman:problem:browsehub.sha256_mismatch",
+            "status": 422,
+            "title": "Uploaded payload SHA-256 mismatch",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "UploadInProgress",
+            "code": "browsehub.upload_in_progress",
+            "type": "urn:packman:problem:browsehub.upload_in_progress",
+            "status": 409,
+            "title": "Another task upload is already in progress",
+            "retryable": true,
+            "category": "conflict"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "UpstreamEmptyBody",
+            "code": "browsehub.upstream_empty_body",
+            "type": "urn:packman:problem:browsehub.upstream_empty_body",
+            "status": 422,
+            "title": "Upstream returned empty response body",
+            "retryable": true,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "UpstreamErrorPage",
+            "code": "browsehub.upstream_error_page",
+            "type": "urn:packman:problem:browsehub.upstream_error_page",
+            "status": 422,
+            "title": "Upstream error page rejected",
+            "retryable": true,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "WorkstationDisabled",
+            "code": "browsehub.workstation_disabled",
+            "type": "urn:packman:problem:browsehub.workstation_disabled",
+            "status": 403,
+            "title": "Workstation is disabled",
+            "retryable": false,
+            "category": "authorization"
+        }
+    ]
+}

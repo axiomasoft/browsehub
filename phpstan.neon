@@ -1,0 +1,11 @@
+includes:
+    - vendor/axiomasoft/packman-devtools/config/phpstan-base.neon
+    - vendor/larastan/larastan/extension.neon
+    - vendor/phpstan/phpstan-strict-rules/rules.neon
+
+parameters:
+    tmpDir: /tmp/browsehub-phpstan
+    paths:
+        - packages/core/src
+        - packages/filament/src
+        - packages/proxyma-bridge/src

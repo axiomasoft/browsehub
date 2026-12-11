@@ -1,0 +1,39 @@
+{
+    "name": "axiomasoft/browsehub-filament",
+    "description": "BrowseHub Filament 5 panel integration — workstation management resource, profile bindings manager, and overview widget.",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.4 <8.7",
+        "axiomasoft/browsehub-core": "self.version",
+        "axiomasoft/packman": "^0.1.2",
+        "axiomasoft/packman-filament": "^0.1.2",
+        "axiomasoft/packman-panels": "^0.1.2",
+        "filament/filament": "^5.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "BrowseHub\\Filament\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "BrowseHub\\Filament\\BrowseHubFilamentServiceProvider"
+            ]
+        },
+        "packman": {
+            "schema-version": 1,
+            "package-type": "integration",
+            "stability": "alpha",
+            "error-prefix": "browsehub",
+            "owns": [
+                "Internal",
+                "Registrars",
+                "Resources",
+                "Support",
+                "Widgets"
+            ]
+        }
+    }
+}

@@ -1,0 +1,107 @@
+{
+    "name": "axiomasoft/browsehub-monorepo",
+    "description": "Development monorepo for BrowseHub — workstation browser control-plane, task queue, Filament administration, and Proxyma bridge.",
+    "type": "project",
+    "license": "proprietary",
+    "repositories": [
+        {
+            "type": "path",
+            "url": "packages/*",
+            "options": {
+                "symlink": true,
+                "versions": {
+                    "axiomasoft/browsehub-core": "1.0.x-dev",
+                    "axiomasoft/browsehub-filament": "1.0.x-dev",
+                    "axiomasoft/browsehub-proxyma-bridge": "1.0.x-dev"
+                }
+            }
+        },
+        {
+            "type": "path",
+            "url": "../packman/packages/*",
+            "options": {
+                "reference": "config",
+                "symlink": true,
+                "versions": {
+                    "axiomasoft/packman": "0.1.2",
+                    "axiomasoft/packman-schema": "0.1.2",
+                    "axiomasoft/packman-plugins": "0.1.2",
+                    "axiomasoft/packman-panels": "0.1.2",
+                    "axiomasoft/packman-filament": "0.1.2",
+                    "axiomasoft/packman-testkit": "0.1.2",
+                    "axiomasoft/packman-devtools": "0.1.2"
+                }
+            }
+        },
+        {
+            "type": "path",
+            "url": "../proxyma/packages/*",
+            "options": {
+                "reference": "config",
+                "symlink": true,
+                "versions": {
+                    "axiomasoft/proxyma-core": "1.1.x-dev",
+                    "axiomasoft/proxyma-filament": "1.1.x-dev"
+                }
+            }
+        }
+    ],
+    "require": {
+        "php": ">=8.4 <8.7",
+        "axiomasoft/browsehub-core": "^1.0",
+        "axiomasoft/browsehub-filament": "^1.0",
+        "axiomasoft/browsehub-proxyma-bridge": "^1.0",
+        "axiomasoft/packman": "^0.1.2",
+        "axiomasoft/packman-filament": "^0.1.2",
+        "axiomasoft/packman-panels": "^0.1.2",
+        "axiomasoft/packman-plugins": "^0.1.2",
+        "axiomasoft/packman-schema": "^0.1.2"
+    },
+    "require-dev": {
+        "axiomasoft/packman-devtools": "^0.1.2",
+        "axiomasoft/packman-testkit": "^0.1.2",
+        "axiomasoft/proxyma-filament": "^1.1",
+        "aws/aws-sdk-php": "^3.322",
+        "driftingly/rector-laravel": "^2.7",
+        "larastan/larastan": "^3.12",
+        "laravel/pao": "^1.1",
+        "laravel/pint": "^1.32",
+        "league/flysystem-aws-s3-v3": "^3.25",
+        "orchestra/testbench": "^11.3",
+        "pestphp/pest": "^5.2",
+        "phpstan/phpstan": "^2.3",
+        "phpstan/phpstan-strict-rules": "^2.0.12",
+        "rector/rector": "^2.6"
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "BrowseHub\\Core\\Tests\\": "packages/core/tests/",
+            "BrowseHub\\Filament\\Tests\\": "packages/filament/tests/",
+            "BrowseHub\\ProxymaBridge\\Tests\\": "packages/proxyma-bridge/tests/",
+            "Tests\\": "tests/"
+        }
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true,
+    "config": {
+        "allow-plugins": {
+            "pestphp/pest-plugin": true,
+            "phpstan/extension-installer": true
+        },
+        "process-timeout": 0,
+        "sort-packages": true
+    },
+    "scripts": {
+        "lint": "vendor/bin/pint",
+        "lint:check": "vendor/bin/pint --test",
+        "analyse": "DB_CONNECTION=pgsql vendor/bin/phpstan analyse --memory-limit=1G --no-progress",
+        "refactor": "vendor/bin/rector process",
+        "refactor:check": "vendor/bin/rector process --dry-run",
+        "test": "vendor/bin/pest --exclude-group=pg --exclude-group=docker-rig",
+        "test:pg": "vendor/bin/pest --group=pg",
+        "gate": "@php vendor/bin/packman gate",
+        "php-api": "@php vendor/bin/packman php-api --check",
+        "error-codes": "@php vendor/bin/packman error-codes --check",
+        "config-schema": "@php vendor/bin/packman config-schema --check"
+    }
+}

@@ -1,0 +1,899 @@
+<?php
+
+declare(strict_types=1);
+
+namespace BrowseHub\Infrastructure\Repositories;
+
+use BrowseHub\Application\Control\ControlOutbox;
+use BrowseHub\Configuration\LocksOptions;
+use BrowseHub\Configuration\TasksOptions;
+use BrowseHub\Contracts\Storage\ArtifactStorage;
+use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
+use BrowseHub\Contracts\Tasks\TaskLeaseGate;
+use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
+use BrowseHub\Database\SchemaTables;
+use BrowseHub\Domain\Dto\StagedArtifact;
+use BrowseHub\Domain\Dto\StoredArtifact;
+use BrowseHub\Domain\Enums\TaskStatus;
+use BrowseHub\Infrastructure\Eloquent\Task;
+use Closure;
+use Illuminate\Database\Connection;
+use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Query\Builder;
+use LogicException;
+use Packman\Attributes\Api;
+use Throwable;
+
+/**
+ * PostgreSQL-first task queue repository enforcing lock ordering (I1), lease fencing (I2),
+ * transaction timeouts without I/O (I3), and single-task transactions in batch reconciliation (I4).
+ */
+#[Api(since: '1.0')]
+final readonly class TaskRepository
+{
+    public function __construct(
+        private ConnectionInterface $db,
+        private TasksOptions $tasksOptions,
+        private LocksOptions $locksOptions,
+        private ControlOutbox $outbox,
+        private ?ArtifactStorage $storage = null,
+        private ?MultipartArtifactStorage $multipartStorage = null,
+        private ?TaskLeaseGate $leaseGate = null,
+        private ?TaskLifecycleObserver $observer = null,
+    ) {}
+
+    public function findById(string $taskId): ?Task
+    {
+        $model = Task::on($this->connectionName())->find($taskId);
+
+        return $model instanceof Task ? $model : null;
+    }
+
+    /**
+     * Claim the next eligible pending task using CTE `FOR UPDATE OF t SKIP LOCKED` and `TaskLeaseGate`.
+     *
+     * @param  list<string>  $poolKeys
+     * @param  list<string>  $allowedOperations
+     */
+    public function claimNext(
+        string $workstationId,
+        string $profileName,
+        array $poolKeys,
+        array $allowedOperations,
+        ?string $bindingNamespace,
+        int $leaseSeconds,
+        bool $directOnly = false,
+    ): ?Task {
+        if ($poolKeys === [] || $allowedOperations === []) {
+            return null;
+        }
+
+        $clampedLease = max(60, min($this->tasksOptions->maxLeaseSeconds, $leaseSeconds));
+
+        // Expire stale leases in separate single-task transactions (I1 + I4) before claiming.
+        $this->expireExhaustedLeases($poolKeys, $directOnly);
+
+        $tasksTable = $this->table('tasks');
+        $retries = max(1, $this->tasksOptions->claimRetries);
+
+        for ($attempt = 0; $attempt < $retries; $attempt++) {
+            $this->db->beginTransaction();
+            try {
+                $this->applyTimeouts();
+
+                $activeLease = $this->db->table($tasksTable)
+                    ->where('assigned_workstation_id', $workstationId)
+                    ->where('assigned_profile_name', $profileName)
+                    ->where('status', TaskStatus::Leased->value)
+                    ->whereRaw('lease_until > clock_timestamp()')
+                    ->limit(1)
+                    ->first(['id']);
+
+                if ($activeLease !== null) {
+                    $this->db->commit();
+
+                    return null;
+                }
+
+                $candidate = $this->db->table($tasksTable.' as t')
+                    ->select('t.id')
+                    ->where('t.status', TaskStatus::Pending->value)
+                    ->whereIn('t.route_pool_key', $poolKeys)
+                    ->whereIn('t.operation_kind', $allowedOperations)
+                    ->whereRaw("t.attempts < GREATEST(1, COALESCE((t.context_payload->>'max_attempts')::int, ?))", [
+                        $this->tasksOptions->maxAttempts,
+                    ]);
+
+                if ($directOnly) {
+                    $candidate->whereRaw("(t.route_pool_key = 'direct' OR COALESCE((t.context_payload->>'allow_direct')::boolean, false) = true)");
+                }
+
+                if ($bindingNamespace !== null && $bindingNamespace !== '') {
+                    $candidate->where(static function (Builder $query) use ($bindingNamespace): void {
+                        $query->whereNull('t.namespace')->orWhere('t.namespace', $bindingNamespace);
+                    });
+                }
+
+                $this->leaseGate?->applyClaimFilter($candidate, 't');
+
+                $candidateSql = $candidate->toSql().' ORDER BY t.created_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED';
+                $bindings = [
+                    ...$candidate->getBindings(),
+                    $workstationId,
+                    $profileName,
+                    $clampedLease,
+                ];
+
+                $claimed = $this->db->selectOne(
+                    "WITH candidate AS (
+                        {$candidateSql}
+                    )
+                    UPDATE {$tasksTable} t
+                    SET status = 'leased',
+                        attempts = t.attempts + 1,
+                        assigned_workstation_id = ?,
+                        assigned_profile_name = ?,
+                        lease_until = clock_timestamp() + make_interval(secs => ?),
+                        last_heartbeat_at = clock_timestamp(),
+                        updated_at = clock_timestamp()
+                    FROM candidate
+                    WHERE t.id = candidate.id
+                    RETURNING t.*,
+                              to_char(t.lease_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS lease_until_iso",
+                    $bindings,
+                );
+
+                if (! is_object($claimed)) {
+                    $this->db->commit();
+
+                    return null;
+                }
+
+                $task = $this->hydrateTask($claimed);
+                if ($this->leaseGate !== null && ! $this->leaseGate->isClaimableLocked($task)) {
+                    $this->db->rollBack();
+
+                    continue;
+                }
+
+                $this->db->commit();
+
+                return $task;
+            } catch (Throwable $exception) {
+                $this->db->rollBack();
+
+                throw $exception;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Extend active lease strictly matching `(workstation_id, profile_name, attempts)` (fencing I2).
+     *
+     * @return array{outcome: 'renewed'|'not_found'|'forbidden'|'lease_superseded', lease_until?: string}
+     */
+    public function renewLease(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        int $leaseSeconds,
+        ?int $bytesTransferred,
+    ): array {
+        $clampedLease = max(60, min($this->tasksOptions->maxLeaseSeconds, $leaseSeconds));
+        $tasksTable = $this->table('tasks');
+
+        $row = $this->db->selectOne(
+            "UPDATE {$tasksTable}
+             SET lease_until = clock_timestamp() + make_interval(secs => ?),
+                 last_heartbeat_at = clock_timestamp(),
+                 bytes_transferred = GREATEST(COALESCE(bytes_transferred, 0), COALESCE(?, 0)),
+                 updated_at = clock_timestamp()
+             WHERE id = ?
+               AND status = 'leased'
+               AND assigned_workstation_id = ?
+               AND assigned_profile_name = ?
+               AND attempts = ?
+             RETURNING to_char(lease_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS lease_until_iso",
+            [$clampedLease, $bytesTransferred, $taskId, $workstationId, $profileName, $leaseAttempt],
+        );
+
+        if (is_object($row) && isset($row->lease_until_iso) && is_string($row->lease_until_iso)) {
+            return [
+                'outcome' => 'renewed',
+                'lease_until' => $row->lease_until_iso,
+            ];
+        }
+
+        $existing = $this->findById($taskId);
+        if (! $existing instanceof Task) {
+            return ['outcome' => 'not_found'];
+        }
+
+        if (
+            $existing->status === TaskStatus::Leased
+            && ($existing->assigned_workstation_id !== $workstationId || $existing->assigned_profile_name !== $profileName)
+        ) {
+            return ['outcome' => 'forbidden'];
+        }
+
+        return ['outcome' => 'lease_superseded'];
+    }
+
+    /**
+     * Pre-check upload ownership outside transaction before streaming bytes.
+     *
+     * @return array{outcome: 'ok'|'not_found'|'forbidden'|'lease_superseded', task?: Task}
+     */
+    public function checkUploadOwnership(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+    ): array {
+        $task = $this->findById($taskId);
+        if (! $task instanceof Task) {
+            return ['outcome' => 'not_found'];
+        }
+
+        $guard = $this->checkLeaseAccess($task, $workstationId, $profileName, $leaseAttempt);
+        if ($guard !== null) {
+            return ['outcome' => $guard];
+        }
+
+        return ['outcome' => 'ok', 'task' => $task];
+    }
+
+    /**
+     * Commit a staged artifact atomically under pre-lock I1, I2 fencing, and I3 timeouts.
+     *
+     * @return array{outcome: 'uploaded'|'not_found'|'forbidden'|'lease_superseded', artifact?: StoredArtifact, task?: Task}
+     */
+    public function markUploaded(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        StagedArtifact $staged,
+        string $transportTier,
+        bool $multipart = false,
+    ): array {
+        $snapshot = $this->findById($taskId);
+        if (! $snapshot instanceof Task) {
+            return ['outcome' => 'not_found'];
+        }
+
+        return $this->runLockedTransaction(function () use (
+            $snapshot,
+            $taskId,
+            $workstationId,
+            $profileName,
+            $leaseAttempt,
+            $staged,
+            $transportTier,
+            $multipart,
+        ): array {
+            // Invariant I1: acquire host-domain locks BEFORE locking bh_tasks.
+            $this->observer?->lockBeforeTask($snapshot, $staged);
+
+            $tasksTable = $this->table('tasks');
+            $lockedRow = $this->db->selectOne("SELECT * FROM {$tasksTable} WHERE id = ? FOR UPDATE", [$taskId]);
+            $lockedTask = is_object($lockedRow) ? $this->hydrateTask($lockedRow) : null;
+
+            $guard = $this->checkLeaseAccess($lockedTask, $workstationId, $profileName, $leaseAttempt);
+            if ($guard !== null || ! $lockedTask instanceof Task) {
+                return ['outcome' => $guard ?? 'not_found'];
+            }
+
+            $stored = $this->storage !== null
+                ? $this->storage->commitLocked($lockedTask, $staged)
+                : new StoredArtifact(
+                    artifactRef: $staged->stagingKey,
+                    filename: $staged->filename,
+                    mime: $staged->mime,
+                    sizeBytes: $staged->sizeBytes,
+                    sha256: $staged->sha256,
+                    detectedExtension: $staged->detectedExtension,
+                    metadata: $staged->metadata,
+                );
+
+            $updated = $this->db->update(
+                "UPDATE {$tasksTable}
+                 SET status = 'uploaded',
+                     lease_until = NULL,
+                     assigned_workstation_id = NULL,
+                     assigned_profile_name = NULL,
+                     transport_tier = ?,
+                     bytes_transferred = ?,
+                     artifact_ref = ?,
+                     artifact_filename = ?,
+                     artifact_mime = ?,
+                     artifact_size_bytes = ?,
+                     artifact_sha256 = decode(?, 'hex'),
+                     error_code = NULL,
+                     error_detail = NULL,
+                     updated_at = clock_timestamp()
+                 WHERE id = ?
+                   AND status = 'leased'
+                   AND assigned_workstation_id = ?
+                   AND assigned_profile_name = ?
+                   AND attempts = ?",
+                [
+                    $transportTier,
+                    $stored->sizeBytes,
+                    $stored->artifactRef,
+                    $stored->filename,
+                    $stored->mime,
+                    $stored->sizeBytes,
+                    $stored->sha256,
+                    $taskId,
+                    $workstationId,
+                    $profileName,
+                    $leaseAttempt,
+                ],
+            );
+
+            if ($updated !== 1) {
+                return ['outcome' => 'lease_superseded'];
+            }
+
+            if ($multipart) {
+                $receiptJson = json_encode([
+                    'task_id' => $taskId,
+                    'artifact_ref' => $stored->artifactRef,
+                    'size_bytes' => $stored->sizeBytes,
+                    'sha256' => $stored->sha256,
+                    'detected_extension' => $stored->detectedExtension,
+                ], JSON_THROW_ON_ERROR);
+
+                $this->db->update(
+                    "UPDATE {$tasksTable}
+                     SET multipart_upload = jsonb_set(COALESCE(multipart_upload, '{}'::jsonb), '{receipt}', ?::jsonb)
+                     WHERE id = ?",
+                    [$receiptJson, $taskId],
+                );
+            }
+
+            $fresh = $this->findById($taskId) ?? $lockedTask;
+            $this->observer?->onUploaded($fresh, $stored);
+
+            return [
+                'outcome' => 'uploaded',
+                'artifact' => $stored,
+                'task' => $fresh,
+            ];
+        });
+    }
+
+    /**
+     * Record a worker failure: requeue to `pending` when retryable and attempts remain, or fail terminally.
+     *
+     * @return array{outcome: 'requeued'|'failed'|'not_found'|'forbidden'|'lease_superseded', status?: string, attempts?: int}
+     */
+    public function markFailed(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        string $errorCode,
+        ?string $detail,
+        bool $retryable,
+    ): array {
+        $snapshot = $this->findById($taskId);
+        if (! $snapshot instanceof Task) {
+            return ['outcome' => 'not_found'];
+        }
+
+        /** @var array{key: string, upload_id: string}|null $abortTarget */
+        $abortTarget = null;
+
+        $result = $this->runLockedTransaction(function () use (
+            $snapshot,
+            $taskId,
+            $workstationId,
+            $profileName,
+            $leaseAttempt,
+            $errorCode,
+            $detail,
+            $retryable,
+            &$abortTarget,
+        ): array {
+            // Invariant I1: pre-lock before locking bh_tasks.
+            $this->observer?->lockBeforeTask($snapshot, null);
+
+            $tasksTable = $this->table('tasks');
+            $lockedRow = $this->db->selectOne("SELECT * FROM {$tasksTable} WHERE id = ? FOR UPDATE", [$taskId]);
+            $lockedTask = is_object($lockedRow) ? $this->hydrateTask($lockedRow) : null;
+
+            $guard = $this->checkLeaseAccess($lockedTask, $workstationId, $profileName, $leaseAttempt);
+            if ($guard !== null || ! $lockedTask instanceof Task) {
+                return ['outcome' => $guard ?? 'not_found'];
+            }
+
+            $attempts = $lockedTask->attempts;
+            $maxAttempts = max(1, min(10, is_int($lockedTask->context_payload['max_attempts'] ?? null)
+                ? $lockedTask->context_payload['max_attempts']
+                : $this->tasksOptions->maxAttempts));
+
+            $nextStatus = ($retryable && $attempts < $maxAttempts)
+                ? TaskStatus::Pending->value
+                : TaskStatus::Failed->value;
+
+            $updated = $this->db->update(
+                "UPDATE {$tasksTable}
+                 SET status = ?,
+                     lease_until = NULL,
+                     assigned_workstation_id = NULL,
+                     assigned_profile_name = NULL,
+                     error_code = ?,
+                     error_detail = ?,
+                     updated_at = clock_timestamp()
+                 WHERE id = ?
+                   AND status = 'leased'
+                   AND assigned_workstation_id = ?
+                   AND assigned_profile_name = ?
+                   AND attempts = ?",
+                [$nextStatus, $errorCode, $detail, $taskId, $workstationId, $profileName, $leaseAttempt],
+            );
+
+            if ($updated !== 1) {
+                return ['outcome' => 'lease_superseded'];
+            }
+
+            $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
+            $fresh = $this->findById($taskId) ?? $lockedTask;
+
+            if ($nextStatus === TaskStatus::Failed->value) {
+                $this->observer?->onFailed($fresh, $errorCode, $detail);
+            } else {
+                $this->outbox->workAvailable($fresh->route_pool_key);
+            }
+
+            return [
+                'outcome' => $nextStatus === TaskStatus::Pending->value ? 'requeued' : 'failed',
+                'status' => $nextStatus,
+                'attempts' => $attempts,
+            ];
+        });
+
+        // Best-effort S3 multipart abort strictly outside the DB transaction (I3).
+        if ($abortTarget !== null && in_array($result['outcome'], ['requeued', 'failed'], true)) {
+            $this->bestEffortAbortMultipart($abortTarget['key'], $abortTarget['upload_id']);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Transition an uploaded task to `consumed` inside the caller's transaction.
+     */
+    public function markConsumedLocked(string $taskId): void
+    {
+        if ($this->db->transactionLevel() === 0) {
+            throw new LogicException('TaskRepository::markConsumedLocked() requires an active transaction.');
+        }
+
+        $tasksTable = $this->table('tasks');
+        $updated = $this->db->update(
+            "UPDATE {$tasksTable}
+             SET status = 'consumed',
+                 updated_at = clock_timestamp()
+             WHERE id = ? AND status = 'uploaded'",
+            [$taskId],
+        );
+
+        if ($updated !== 1) {
+            throw new LogicException("Expected uploaded BrowseHub task '{$taskId}'.");
+        }
+
+        $task = $this->findById($taskId);
+        if ($task instanceof Task) {
+            $this->observer?->onConsumed($task);
+        }
+    }
+
+    /**
+     * Retire a mismatched pending/uploaded task using pre-lock ordering (I1).
+     */
+    public function retireMismatchedActiveTask(string $taskId, string $errorCode, string $detail): bool
+    {
+        $snapshot = $this->findById($taskId);
+        if (! $snapshot instanceof Task) {
+            return false;
+        }
+
+        return $this->runLockedTransaction(function () use ($snapshot, $taskId, $errorCode, $detail): bool {
+            $this->observer?->lockBeforeTask($snapshot, null);
+
+            $tasksTable = $this->table('tasks');
+            $lockedRow = $this->db->selectOne(
+                "SELECT * FROM {$tasksTable} WHERE id = ? AND status IN ('pending', 'uploaded') FOR UPDATE",
+                [$taskId],
+            );
+            if (! is_object($lockedRow)) {
+                return false;
+            }
+
+            $updated = $this->db->update(
+                "UPDATE {$tasksTable}
+                 SET status = 'failed',
+                     lease_until = NULL,
+                     assigned_workstation_id = NULL,
+                     assigned_profile_name = NULL,
+                     artifact_ref = NULL,
+                     artifact_filename = NULL,
+                     artifact_mime = NULL,
+                     artifact_size_bytes = NULL,
+                     artifact_sha256 = NULL,
+                     error_code = ?,
+                     error_detail = ?,
+                     updated_at = clock_timestamp()
+                 WHERE id = ? AND status IN ('pending', 'uploaded')",
+                [$errorCode, $detail, $taskId],
+            );
+
+            if ($updated !== 1) {
+                return false;
+            }
+
+            $fresh = $this->findById($taskId) ?? $snapshot;
+            $this->observer?->onFailed($fresh, $errorCode, $detail);
+
+            return true;
+        });
+    }
+
+    /**
+     * Reconcile orphaned active tasks one task per transaction (I1 + I4).
+     *
+     * @param  (callable(Task): bool)|null  $isOrphaned
+     */
+    public function reconcileOrphanedTasks(int $limit = 50, ?callable $isOrphaned = null): int
+    {
+        $bounded = max(1, min(200, $limit));
+        $tasksTable = $this->table('tasks');
+
+        $candidates = $this->db->select(
+            "SELECT id
+             FROM {$tasksTable}
+             WHERE status IN ('pending', 'leased', 'uploaded')
+             ORDER BY updated_at, id
+             LIMIT ?",
+            [$bounded],
+        );
+
+        $reconciled = 0;
+
+        foreach ($candidates as $candidate) {
+            $taskId = is_object($candidate) && isset($candidate->id) && is_string($candidate->id) ? $candidate->id : null;
+            if ($taskId === null) {
+                continue;
+            }
+
+            $snapshot = $this->findById($taskId);
+            if (! $snapshot instanceof Task) {
+                continue;
+            }
+
+            if ($isOrphaned !== null && ! $isOrphaned($snapshot)) {
+                continue;
+            }
+
+            /** @var array{key: string, upload_id: string}|null $abortTarget */
+            $abortTarget = null;
+
+            $didReconcile = $this->runLockedTransaction(function () use ($snapshot, $taskId, &$abortTarget): bool {
+                $this->observer?->lockBeforeTask($snapshot, null);
+
+                $tasksTable = $this->table('tasks');
+                $lockedRow = $this->db->selectOne(
+                    "SELECT *
+                     FROM {$tasksTable}
+                     WHERE id = ? AND status IN ('pending', 'leased', 'uploaded')
+                     FOR UPDATE SKIP LOCKED",
+                    [$taskId],
+                );
+                if (! is_object($lockedRow)) {
+                    return false;
+                }
+
+                $lockedTask = $this->hydrateTask($lockedRow);
+                $updated = $this->db->update(
+                    "UPDATE {$tasksTable}
+                     SET status = 'failed',
+                         lease_until = NULL,
+                         assigned_workstation_id = NULL,
+                         assigned_profile_name = NULL,
+                         artifact_ref = NULL,
+                         artifact_filename = NULL,
+                         artifact_mime = NULL,
+                         artifact_size_bytes = NULL,
+                         artifact_sha256 = NULL,
+                         error_code = 'owner_terminal',
+                         error_detail = 'Task owner reached terminal state during reconciliation.',
+                         updated_at = clock_timestamp()
+                     WHERE id = ? AND status IN ('pending', 'leased', 'uploaded')",
+                    [$taskId],
+                );
+
+                if ($updated !== 1) {
+                    return false;
+                }
+
+                $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
+                $fresh = $this->findById($taskId) ?? $lockedTask;
+                $this->observer?->onFailed($fresh, 'owner_terminal', 'Task owner reached terminal state during reconciliation.');
+
+                return true;
+            });
+
+            if ($didReconcile) {
+                $reconciled++;
+                if ($abortTarget !== null) {
+                    $this->bestEffortAbortMultipart($abortTarget['key'], $abortTarget['upload_id']);
+                }
+            }
+        }
+
+        return $reconciled;
+    }
+
+    /**
+     * Expire timed-out leases one task per transaction (I1 + I4).
+     *
+     * @param  list<string>  $poolKeys
+     */
+    public function expireExhaustedLeases(array $poolKeys = [], bool $directOnly = false, int $limit = 10): int
+    {
+        $bounded = max(1, min(100, $limit));
+        $tasksTable = $this->table('tasks');
+        $grace = $this->tasksOptions->leaseGraceSeconds;
+
+        $query = $this->db->table($tasksTable.' as t')
+            ->select('t.id')
+            ->where('t.status', TaskStatus::Leased->value)
+            ->whereRaw('t.lease_until < clock_timestamp() - make_interval(secs => ?)', [$grace])
+            ->orderBy('t.lease_until')
+            ->orderBy('t.id')
+            ->limit($bounded);
+
+        if ($poolKeys !== []) {
+            $query->whereIn('t.route_pool_key', $poolKeys);
+        }
+
+        if ($directOnly) {
+            $query->whereRaw("(t.route_pool_key = 'direct' OR COALESCE((t.context_payload->>'allow_direct')::boolean, false) = true)");
+        }
+
+        $candidateIds = $query->pluck('t.id')->filter(static fn (mixed $id): bool => is_string($id))->values()->all();
+        $expiredCount = 0;
+
+        foreach ($candidateIds as $taskId) {
+            $snapshot = $this->findById($taskId);
+            if (! $snapshot instanceof Task) {
+                continue;
+            }
+
+            /** @var array{key: string, upload_id: string}|null $abortTarget */
+            $abortTarget = null;
+            $becameFailed = false;
+
+            $changed = $this->runLockedTransaction(function () use (
+                $snapshot,
+                $taskId,
+                $grace,
+                &$abortTarget,
+                &$becameFailed,
+            ): bool {
+                $this->observer?->lockBeforeTask($snapshot, null);
+
+                $tasksTable = $this->table('tasks');
+                $lockedRow = $this->db->selectOne(
+                    "SELECT *
+                     FROM {$tasksTable}
+                     WHERE id = ?
+                       AND status = 'leased'
+                       AND lease_until < clock_timestamp() - make_interval(secs => ?)
+                     FOR UPDATE SKIP LOCKED",
+                    [$taskId, $grace],
+                );
+                if (! is_object($lockedRow)) {
+                    return false;
+                }
+
+                $lockedTask = $this->hydrateTask($lockedRow);
+                $maxAttempts = max(1, min(10, is_int($lockedTask->context_payload['max_attempts'] ?? null)
+                    ? $lockedTask->context_payload['max_attempts']
+                    : $this->tasksOptions->maxAttempts));
+
+                if ($lockedTask->attempts < $maxAttempts) {
+                    $updated = $this->db->update(
+                        "UPDATE {$tasksTable}
+                         SET status = 'pending',
+                             lease_until = NULL,
+                             assigned_workstation_id = NULL,
+                             assigned_profile_name = NULL,
+                             updated_at = clock_timestamp()
+                         WHERE id = ? AND status = 'leased'",
+                        [$taskId],
+                    );
+
+                    if ($updated === 1) {
+                        $this->outbox->workAvailable($lockedTask->route_pool_key);
+
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                $detail = 'BrowseHub task lease expired and reached maximum claim attempts.';
+                $updated = $this->db->update(
+                    "UPDATE {$tasksTable}
+                     SET status = 'failed',
+                         lease_until = NULL,
+                         assigned_workstation_id = NULL,
+                         assigned_profile_name = NULL,
+                         error_code = 'lease_attempts_exhausted',
+                         error_detail = ?,
+                         updated_at = clock_timestamp()
+                     WHERE id = ? AND status = 'leased'",
+                    [$detail, $taskId],
+                );
+
+                if ($updated !== 1) {
+                    return false;
+                }
+
+                $becameFailed = true;
+                $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
+                $fresh = $this->findById($taskId) ?? $lockedTask;
+                $this->observer?->onFailed($fresh, 'lease_attempts_exhausted', $detail);
+
+                return true;
+            });
+
+            if ($changed) {
+                $expiredCount++;
+                if ($becameFailed && $abortTarget !== null) {
+                    $this->bestEffortAbortMultipart($abortTarget['key'], $abortTarget['upload_id']);
+                }
+            }
+        }
+
+        return $expiredCount;
+    }
+
+    /**
+     * Update `multipart_upload` session JSON strictly when leased to the active attempt (fencing I2).
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public function saveMultipartSession(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        array $session,
+    ): bool {
+        $tasksTable = $this->table('tasks');
+        $encoded = json_encode($session, JSON_THROW_ON_ERROR);
+
+        return $this->db->update(
+            "UPDATE {$tasksTable}
+             SET multipart_upload = ?::jsonb,
+                 updated_at = clock_timestamp()
+             WHERE id = ?
+               AND status = 'leased'
+               AND attempts = ?
+               AND assigned_workstation_id = ?
+               AND assigned_profile_name = ?",
+            [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName],
+        ) === 1;
+    }
+
+    /** @return 'not_found'|'forbidden'|'lease_superseded'|null */
+    private function checkLeaseAccess(?Task $task, string $workstationId, string $profileName, int $leaseAttempt): ?string
+    {
+        if (! $task instanceof Task) {
+            return 'not_found';
+        }
+
+        if ($task->status !== TaskStatus::Leased) {
+            return 'lease_superseded';
+        }
+
+        if ($task->assigned_workstation_id !== $workstationId || $task->assigned_profile_name !== $profileName) {
+            return 'forbidden';
+        }
+
+        if ($task->attempts !== $leaseAttempt) {
+            return 'lease_superseded';
+        }
+
+        return null;
+    }
+
+    /**
+     * @template T
+     *
+     * @param  Closure(): T  $callback
+     * @return T
+     */
+    private function runLockedTransaction(Closure $callback): mixed
+    {
+        return $this->db->transaction(function () use ($callback): mixed {
+            $this->applyTimeouts();
+
+            return $callback();
+        });
+    }
+
+    private function applyTimeouts(): void
+    {
+        if (! ($this->db instanceof Connection) || $this->db->getDriverName() !== 'pgsql') {
+            return;
+        }
+
+        $this->db->statement("SET LOCAL lock_timeout = '{$this->locksOptions->lockTimeout}'");
+        $this->db->statement("SET LOCAL statement_timeout = '{$this->locksOptions->statementTimeout}'");
+    }
+
+    private function hydrateTask(object $row): Task
+    {
+        $attributes = get_object_vars($row);
+        unset($attributes['lease_until_iso']);
+
+        $task = new Task;
+        $task->setConnection($this->connectionName());
+        $task->setRawAttributes($attributes, sync: true);
+        $task->exists = true;
+
+        return $task;
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $multipart
+     * @return array{key: string, upload_id: string}|null
+     */
+    private function extractMultipartAbortTarget(?array $multipart): ?array
+    {
+        if ($multipart === null) {
+            return null;
+        }
+
+        $key = $multipart['key'] ?? null;
+        $uploadId = $multipart['upload_id'] ?? null;
+        if (! is_string($key) || $key === '' || ! is_string($uploadId) || $uploadId === '') {
+            return null;
+        }
+
+        return ['key' => $key, 'upload_id' => $uploadId];
+    }
+
+    private function bestEffortAbortMultipart(string $key, string $uploadId): void
+    {
+        if ($this->multipartStorage === null || ! $this->multipartStorage->isEnabled()) {
+            return;
+        }
+
+        try {
+            $this->multipartStorage->abort($key, $uploadId);
+            $this->multipartStorage->deleteStaging($key);
+        } catch (Throwable) {
+            // Best-effort cleanup outside transaction; S3 lifecycle rules backstop orphans.
+        }
+    }
+
+    private function table(string $noun): string
+    {
+        return SchemaTables::table($noun, $this->db instanceof Connection ? $this->db : null);
+    }
+
+    private function connectionName(): ?string
+    {
+        return $this->db instanceof Connection ? $this->db->getName() : null;
+    }
+}
