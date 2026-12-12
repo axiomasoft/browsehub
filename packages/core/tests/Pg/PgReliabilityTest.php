@@ -262,3 +262,119 @@ it('gives a generic upstream block its own generation so recovery is re-applied'
         ->and($recovered['desired_generation'])->not->toBe($blocked['desired_generation'])
         ->and($this->db->table('bh_profile_bindings')->where('workstation_id', $ws)->value('desired_generation'))->toBe($plain);
 });
+
+/**
+ * Records the lifecycle callbacks a repository makes, for the transition tests below.
+ */
+function bhRecordingObserver(): TaskLifecycleObserver
+{
+    return new class implements TaskLifecycleObserver
+    {
+        /** @var list<string> */
+        public array $events = [];
+
+        public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void
+        {
+            $this->events[] = 'lock:'.$task->consumer_ref;
+        }
+
+        public function onUploaded(Task $task, StoredArtifact $artifact): void
+        {
+            $this->events[] = 'uploaded:'.$task->consumer_ref;
+        }
+
+        public function onFailed(Task $task, string $errorCode, ?string $detail): void
+        {
+            $this->events[] = 'failed:'.$task->consumer_ref.':'.$errorCode;
+        }
+
+        public function onConsumed(Task $task): void
+        {
+            $this->events[] = 'consumed:'.$task->consumer_ref;
+        }
+    };
+}
+
+/** Moves a task straight to `uploaded` with the artifact columns the table constraint requires. */
+function bhForceUploaded(Connection $db, string $taskId): void
+{
+    $db->update(
+        "UPDATE bh_tasks
+         SET status = 'uploaded', lease_until = NULL, assigned_workstation_id = NULL, assigned_profile_name = NULL,
+             artifact_ref = 'artifacts/forced.pdf', artifact_size_bytes = 10, artifact_sha256 = decode(repeat('ab', 32), 'hex')
+         WHERE id = ?",
+        [$taskId],
+    );
+}
+
+it('requeues a retryable failure while attempts remain and fences the stale lease', function (): void {
+    $repo = app(TaskRepository::class);
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-requeue', 'pool-alpha')['workstation_id'];
+    $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(bhRequest('requeue', ['max_attempts' => 2])))->task;
+    $claim = static fn (): ?Task => $repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+
+    expect($claim()?->id)->toBe($task->id)
+        ->and($repo->markFailed($task->id, $ws, 'p01', 1, 'timeout', 'slow', true))
+        ->toBe(['outcome' => 'requeued', 'status' => 'pending', 'attempts' => 1]);
+
+    $row = $this->db->table('bh_tasks')->where('id', $task->id)->first(['status', 'lease_until', 'assigned_workstation_id', 'error_code']);
+    expect($row?->status)->toBe('pending')
+        ->and($row?->lease_until)->toBeNull()
+        ->and($row?->assigned_workstation_id)->toBeNull()
+        ->and($row?->error_code)->toBe('timeout');
+
+    expect($claim()?->attempts)->toBe(2)
+        // The first lease (attempt 1) is gone: its late failure report must not touch attempt 2.
+        ->and($repo->markFailed($task->id, $ws, 'p01', 1, 'timeout', null, true)['outcome'])->toBe('lease_superseded')
+        // max_attempts = 2 is spent, so a retryable failure of attempt 2 is terminal.
+        ->and($repo->markFailed($task->id, $ws, 'p01', 2, 'timeout', null, true)['outcome'])->toBe('failed')
+        ->and($repo->markFailed(Str::uuid()->toString(), $ws, 'p01', 1, 'timeout', null, true)['outcome'])->toBe('not_found');
+});
+
+it('consumes only uploaded tasks and only inside the caller transaction', function (): void {
+    $observer = bhRecordingObserver();
+    $repo = new TaskRepository($this->db, app(TasksOptions::class), new LocksOptions, app(ControlOutbox::class), observer: $observer);
+    $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(bhRequest('consume')))->task;
+
+    expect(fn () => $repo->markConsumedLocked($task->id))
+        ->toThrow(LogicException::class, 'requires an active transaction');
+    expect(fn () => $this->db->transaction(static fn () => $repo->markConsumedLocked($task->id)))
+        ->toThrow(LogicException::class, 'Expected uploaded BrowseHub task');
+    expect($this->db->table('bh_tasks')->where('id', $task->id)->value('status'))->toBe('pending');
+
+    bhForceUploaded($this->db, $task->id);
+    $this->db->transaction(static fn () => $repo->markConsumedLocked($task->id));
+
+    expect($this->db->table('bh_tasks')->where('id', $task->id)->value('status'))->toBe('consumed')
+        ->and($observer->events)->toBe(['consumed:consume']);
+});
+
+it('retires pending and uploaded tasks but never a leased one', function (): void {
+    $observer = bhRecordingObserver();
+    $repo = new TaskRepository($this->db, app(TasksOptions::class), new LocksOptions, app(ControlOutbox::class), observer: $observer);
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-retire', 'pool-alpha')['workstation_id'];
+    $queue = app(TaskQueueService::class);
+    [$leased, $pending, $uploaded] = $this->db->transaction(static fn (): array => [
+        $queue->enqueue(bhRequest('retire-leased'))->task,
+        $queue->enqueue(bhRequest('retire-pending'))->task,
+        $queue->enqueue(bhRequest('retire-uploaded'))->task,
+    ]);
+    expect($repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->id)->toBe($leased->id);
+    bhForceUploaded($this->db, $uploaded->id);
+    $observer->events = [];
+
+    expect($repo->retireMismatchedActiveTask($leased->id, 'consumer_mismatch', 'leased'))->toBeFalse()
+        ->and($repo->retireMismatchedActiveTask(Str::uuid()->toString(), 'consumer_mismatch', 'missing'))->toBeFalse()
+        ->and($repo->retireMismatchedActiveTask($pending->id, 'consumer_mismatch', 'pending'))->toBeTrue()
+        ->and($repo->retireMismatchedActiveTask($uploaded->id, 'consumer_mismatch', 'uploaded'))->toBeTrue()
+        ->and($repo->retireMismatchedActiveTask($uploaded->id, 'consumer_mismatch', 'again'))->toBeFalse();
+
+    $rows = $this->db->table('bh_tasks')->orderBy('consumer_ref')->get(['consumer_ref', 'status', 'error_code', 'artifact_ref'])
+        ->map(static fn (object $row): array => (array) $row)->all();
+    expect($rows)->toBe([
+        ['consumer_ref' => 'retire-leased', 'status' => 'leased', 'error_code' => null, 'artifact_ref' => null],
+        ['consumer_ref' => 'retire-pending', 'status' => 'failed', 'error_code' => 'consumer_mismatch', 'artifact_ref' => null],
+        ['consumer_ref' => 'retire-uploaded', 'status' => 'failed', 'error_code' => 'consumer_mismatch', 'artifact_ref' => null],
+    ])->and($observer->events)->toContain('failed:retire-pending:consumer_mismatch', 'failed:retire-uploaded:consumer_mismatch')
+        ->and($observer->events)->not->toContain('failed:retire-leased:consumer_mismatch');
+});
