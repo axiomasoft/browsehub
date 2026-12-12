@@ -208,3 +208,26 @@ it('takes the upload lock on the write connection of a read/write split', functi
         $split->disconnect();
     }
 });
+
+it('never regresses desired_generation when a binding changes during GET /config', function (): void {
+    $provider = bhDecoratedProvider(app(ProxyProvider::class));
+    $this->app->instance(ProxyProvider::class, $provider);
+    $sync = app(WorkstationSyncService::class);
+    $ws = $sync->registerWorkstation('ws-cas')['workstation_id'];
+    $sync->bindProfile($ws, 'p01', 'route-a');
+
+    // A route revision bump makes /config recompute (and want to persist) a new generation.
+    $this->db->table('bh_profile_bindings')->where('workstation_id', $ws)->update(['desired_generation' => 'b1:r1:e3:c4']);
+    $peer = $this->connectionPdo('browsehub-concurrent-bind');
+    $provider->onDescribeRoutes = static function () use ($peer, $ws): void {
+        // A concurrent bindProfile() commits revision 2 after /config has read revision 1.
+        $peer->prepare("UPDATE bh_profile_bindings SET binding_revision = 2, desired_generation = 'b2:r2:e3:c4' WHERE workstation_id = ?")
+            ->execute([$ws]);
+    };
+
+    $sync->desiredConfigForWorkstation($ws);
+
+    $row = $this->db->table('bh_profile_bindings')->where('workstation_id', $ws)->first(['binding_revision', 'desired_generation']);
+    expect($row?->binding_revision)->toBe(2)
+        ->and($row?->desired_generation)->toBe('b2:r2:e3:c4');
+});

@@ -26,6 +26,24 @@ use SensitiveParameter;
 /**
  * Control-plane owner of workstation authentication, profile-to-route bindings,
  * monotonic `b:r:e:c` generation tuples, and `/config` / `/ack` synchronization.
+ *
+ * @phpstan-type ProfileConfigEntry array{
+ *     profile_name: string,
+ *     namespace: string,
+ *     driver_kind: string,
+ *     desired_running: bool,
+ *     auto_managed: bool,
+ *     mode: 'proxy'|'direct'|'blocked',
+ *     route_ref: ?string,
+ *     route_key: ?string,
+ *     desired_generation: string,
+ *     binding_revision: int,
+ *     force_revoke: bool,
+ *     block_reason: ?string,
+ *     cookie_sync_domains: list<string>,
+ *     default_challenge_profile: ?string,
+ *     proxy: array<string, mixed>|null
+ * }
  */
 #[Api(since: '1.0')]
 final readonly class WorkstationSyncService
@@ -399,7 +417,6 @@ final readonly class WorkstationSyncService
         }
 
         $profiles = [];
-        $bindingsTable = $this->workstations->table('profile_bindings');
         foreach ($bindings as $binding) {
             $routeRef = $binding->route_ref;
             $removedFromProfile = $binding->auto_managed
@@ -411,12 +428,7 @@ final readonly class WorkstationSyncService
             $entry = $this->buildProfileConfigEntry($binding, $routeDescriptor, $removedFromProfile);
 
             if ($binding->desired_generation !== $entry['desired_generation']) {
-                $this->db->table($bindingsTable)
-                    ->where('id', $binding->id)
-                    ->update([
-                        'desired_generation' => $entry['desired_generation'],
-                        'updated_at' => $this->nowExpr(),
-                    ]);
+                $this->compareAndSetDesiredGeneration($binding, $entry['desired_generation']);
             }
 
             $profiles[] = $entry;
@@ -458,7 +470,6 @@ final readonly class WorkstationSyncService
                 static fn (?string $r): bool => $r !== null && $r !== '',
             )));
             $routeDescriptors = $routeRefs !== [] ? $this->proxyProvider->describeRoutes($routeRefs) : [];
-            $bindingsTable = $this->workstations->table('profile_bindings');
 
             foreach ($bindings as $binding) {
                 $routeRef = $binding->route_ref;
@@ -477,12 +488,7 @@ final readonly class WorkstationSyncService
                 );
 
                 if ($binding->desired_generation !== $descriptor['generation']) {
-                    $this->db->table($bindingsTable)
-                        ->where('id', $binding->id)
-                        ->update([
-                            'desired_generation' => $descriptor['generation'],
-                            'updated_at' => $this->nowExpr(),
-                        ]);
+                    $this->compareAndSetDesiredGeneration($binding, $descriptor['generation']);
                 }
             }
 
@@ -1123,7 +1129,7 @@ final readonly class WorkstationSyncService
         return $activeRouteRefs;
     }
 
-    /** @return array<string, mixed> */
+    /** @return ProfileConfigEntry */
     private function buildProfileConfigEntry(
         ProfileBinding $binding,
         ?RouteDescriptor $routeDescriptor,
@@ -1209,6 +1215,23 @@ final readonly class WorkstationSyncService
         $base['force_revoke'] = true;
 
         return $base;
+    }
+
+    /**
+     * Compare-and-set on the revision and generation that were read: a concurrent bindProfile(),
+     * setProfileDriverKind() or recomputeGenerationsForRouteRefs() may have committed a newer
+     * value meanwhile, and this stale computation must not overwrite (regress) it.
+     */
+    private function compareAndSetDesiredGeneration(ProfileBinding $binding, string $generation): void
+    {
+        $this->db->table($this->workstations->table('profile_bindings'))
+            ->where('id', $binding->id)
+            ->where('binding_revision', $binding->binding_revision)
+            ->where('desired_generation', $binding->desired_generation)
+            ->update([
+                'desired_generation' => $generation,
+                'updated_at' => $this->nowExpr(),
+            ]);
     }
 
     private function assertValidProfileName(string $profileName): void
