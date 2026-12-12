@@ -307,17 +307,15 @@ final readonly class TaskRepository
                 return ['outcome' => 'lease_superseded'];
             }
 
-            $stored = $this->storage !== null
-                ? $this->storage->commitLocked($lockedTask, $staged)
-                : new StoredArtifact(
-                    artifactRef: $staged->stagingKey,
-                    filename: $staged->filename,
-                    mime: $staged->mime,
-                    sizeBytes: $staged->sizeBytes,
-                    sha256: $staged->sha256,
-                    detectedExtension: $staged->detectedExtension,
-                    metadata: $staged->metadata,
-                );
+            $stored = $this->storage?->commitLocked($lockedTask, $staged) ?? new StoredArtifact(
+                artifactRef: $staged->stagingKey,
+                filename: $staged->filename,
+                mime: $staged->mime,
+                sizeBytes: $staged->sizeBytes,
+                sha256: $staged->sha256,
+                detectedExtension: $staged->detectedExtension,
+                metadata: $staged->metadata,
+            );
 
             $updated = $this->db->update(
                 "UPDATE {$tasksTable}

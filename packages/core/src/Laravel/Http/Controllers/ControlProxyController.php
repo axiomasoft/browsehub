@@ -13,6 +13,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 use Packman\Attributes\Api;
+use stdClass;
 
 /**
  * Centrifugo connect and RPC proxy endpoints (`/api/browsehub/v1/centrifugo/*`).
@@ -47,7 +48,7 @@ final readonly class ControlProxyController
         if ($this->outbox->isEnabled()) {
             $subs = [];
             foreach ($this->outbox->channelsForWorkstation($workstation->id) as $channel) {
-                $subs[$channel] = new \stdClass;
+                $subs[$channel] = new stdClass;
             }
             $result['subs'] = $subs;
         }
@@ -84,7 +85,7 @@ final readonly class ControlProxyController
 
         $command = Request::create('/', 'POST', $data, server: [
             'HTTP_ACCEPT' => 'application/json',
-            'HTTP_AUTHORIZATION' => 'Bearer '.(string) $request->bearerToken(),
+            'HTTP_AUTHORIZATION' => 'Bearer '.$request->bearerToken(),
             'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
         ]);
 

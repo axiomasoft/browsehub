@@ -44,7 +44,7 @@ final readonly class TaskQueueService
         $id = $request->taskId ?? (string) Str::uuid();
         $encodedAllowedHosts = $request->allowedRedirectHosts === []
             ? null
-            : json_encode(array_values(array_unique(array_map('strtolower', $request->allowedRedirectHosts))), JSON_THROW_ON_ERROR);
+            : json_encode(array_values(array_unique(array_map(strtolower(...), $request->allowedRedirectHosts))), JSON_THROW_ON_ERROR);
         $encodedContext = json_encode(
             $request->contextPayload,
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,

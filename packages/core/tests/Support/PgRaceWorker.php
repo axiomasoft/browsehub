@@ -43,7 +43,7 @@ $pdo = new PDO(
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     ],
 );
-$pdo->exec('SET search_path TO '.(string) $payload['schema']);
+$pdo->exec('SET search_path TO '.$payload['schema']);
 $pdo->exec("SET application_name TO '".str_replace("'", "''", (string) $payload['app'])."'");
 $pdo->exec("SET lock_timeout TO '4s'");
 
@@ -71,7 +71,7 @@ $proxyProvider = new class implements ProxyProvider
         return ['pool-alpha'];
     }
 
-    public function describeRoute(string $routeRef): ?RouteDescriptor
+    public function describeRoute(string $routeRef): RouteDescriptor
     {
         return new RouteDescriptor($routeRef, 'route-alpha', 2, 3, 4, false, true, false, false, false);
     }
@@ -136,7 +136,7 @@ try {
         exit(0);
     }
 
-    if ($mode === 'reconcile_race' || $mode === 'expire_race' || $mode === 'mark_uploaded_race') {
+    if (in_array($mode, ['reconcile_race', 'expire_race', 'mark_uploaded_race'], true)) {
         $ownerId = (string) $payload['owner_id'];
         $barrierKey = is_string($payload['barrier_key'] ?? null) ? $payload['barrier_key'] : null;
 

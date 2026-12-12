@@ -54,12 +54,6 @@ abstract class BrowseHubMigration extends PackmanMigration
     {
         $schema = $this->schema();
 
-        foreach ($nouns as $noun) {
-            if ($schema->hasTable($this->tableName($noun))) {
-                return true;
-            }
-        }
-
-        return false;
+        return array_any($nouns, fn (string $noun) => $schema->hasTable($this->tableName($noun)));
     }
 }

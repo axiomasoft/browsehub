@@ -222,7 +222,7 @@ it('binds Content-Length, ChecksumSHA256, and UNSIGNED-PAYLOAD into S3 presigned
         options: new MultipartOptions(enabled: true, uploadEndpoint: 'https://s3.example.test', disk: 's3', partSizeBytes: 5 * 1024 * 1024, maxBytes: 100 * 1024 * 1024),
     );
     $checksum = base64_encode(hash('sha256', 'hello', binary: true));
-    expect(fn () => $strictStorage->signedParts('staging/task-1/1/sess-1', 'up-123', 5, [$checksum], time() + 600))
+    expect(fn (): array => $strictStorage->signedParts('staging/task-1/1/sess-1', 'up-123', 5, [$checksum], time() + 600))
         ->toThrow(RuntimeException::class, 'S3 did not bind the size and SHA-256 to the signed part.');
 
     $client = new S3Client([
@@ -277,7 +277,7 @@ it('binds Content-Length, ChecksumSHA256, and UNSIGNED-PAYLOAD into S3 presigned
         ->and($completed->etag)->toBe('"final-etag"');
 
     $completedFake = new CompletedMultipart('s3', 'staging/task-1/1/sess-1', $uploadId, '"final-etag"', 5, '', [$checksum]);
-    expect(fn () => $storage->completeStaging($completedFake->key, $uploadId, 5, [base64_encode(str_repeat('a', 32))]))
+    expect(fn (): CompletedMultipart => $storage->completeStaging($completedFake->key, $uploadId, 5, [base64_encode(str_repeat('a', 32))]))
         ->toThrow(DomainException::class);
 });
 
@@ -415,7 +415,7 @@ it('runs try/finally cleanupStaged and deletes staging when markUploaded throws 
         $artifactThrow,
     );
 
-    expect(fn () => $serviceThrow->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024))
+    expect(fn (): array => $serviceThrow->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024))
         ->toThrow(RuntimeException::class, 'Simulated DB lock timeout');
 
     // Case 2: lease is superseded while promoting -> markUploaded returns lease_superseded -> cleanupStaged($staged) + deleteStaging($completed->key)

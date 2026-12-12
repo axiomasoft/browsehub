@@ -53,7 +53,7 @@ final class PackageSchema
 
         return array_combine(
             self::TABLE_NOUNS,
-            array_map(static fn (string $noun): string => $prefix->table($noun), self::TABLE_NOUNS),
+            array_map($prefix->table(...), self::TABLE_NOUNS),
         );
     }
 }

@@ -295,7 +295,7 @@ final readonly class WorkstationSyncService
         $wsPoolKey = $workstation->route_pool_key;
 
         if ($requestedPoolKey !== null && $requestedPoolKey !== '') {
-            if ($wsPoolKey !== null && $wsPoolKey !== '' && $wsPoolKey !== $requestedPoolKey) {
+            if (! in_array($wsPoolKey, [null, '', $requestedPoolKey], true)) {
                 return ['eligible' => false, 'reason' => 'wrong_route_pool', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
             }
             if ($routeRef !== null) {

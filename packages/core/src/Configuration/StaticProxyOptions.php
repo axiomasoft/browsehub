@@ -163,8 +163,8 @@ final readonly class StaticProxyOptions
                     'credential_version' => $credentialVersion,
                     'is_direct' => $isDirect,
                     'enabled' => is_bool($rawRoute['enabled'] ?? null) ? $rawRoute['enabled'] : true,
-                    'is_retired' => is_bool($rawRoute['is_retired'] ?? null) ? $rawRoute['is_retired'] : false,
-                    'is_unhealthy' => is_bool($rawRoute['is_unhealthy'] ?? null) ? $rawRoute['is_unhealthy'] : false,
+                    'is_retired' => is_bool($rawRoute['is_retired'] ?? null) && $rawRoute['is_retired'],
+                    'is_unhealthy' => is_bool($rawRoute['is_unhealthy'] ?? null) && $rawRoute['is_unhealthy'],
                 ];
             }
         }

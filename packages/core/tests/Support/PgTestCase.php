@@ -191,7 +191,7 @@ abstract class PgTestCase extends CoreTestCase
                     return UpstreamResolutionResult::blocked('route_not_found');
                 }
                 if ($r->isDirect) {
-                    return UpstreamResolutionResult::direct($r->credentialVersion);
+                    return UpstreamResolutionResult::direct();
                 }
 
                 return UpstreamResolutionResult::ok(new ResolvedUpstreamProxy(

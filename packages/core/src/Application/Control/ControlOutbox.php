@@ -7,6 +7,7 @@ namespace BrowseHub\Application\Control;
 use BrowseHub\Configuration\CentrifugoOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
 use BrowseHub\Database\SchemaTables;
+use BrowseHub\Domain\Dto\RouteDescriptor;
 use Illuminate\Database\Connection;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Query\Builder;
@@ -98,7 +99,7 @@ final readonly class ControlOutbox
 
         $activeRoutes = $this->proxyProvider->listActiveRoutesForPool($routePoolKey, includeDirect: false);
         $routeRefs = array_map(
-            static fn ($route): string => $route->routeRef,
+            static fn (RouteDescriptor $route): string => $route->routeRef,
             $activeRoutes,
         );
 
