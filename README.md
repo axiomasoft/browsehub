@@ -14,3 +14,40 @@ cargo clippy -p browsehub-core -- -D warnings
 cargo check -p browsehub-core --no-default-features
 cargo check -p browsehub-core --target x86_64-pc-windows-gnu
 ```
+
+## Quality checks and CI
+
+`.github/workflows/ci.yml` runs on every branch push and on `main`. It is a job graph:
+
+| Stage | Jobs | What they check |
+|---|---|---|
+| Scope | `changes` | Which areas a branch touches compared with `main` (PHP, Rust); `main`, manual runs and CI changes test everything |
+| Quality gates | `quality-repo` | CI contract (`scripts/ci-contract.py`), actionlint with shellcheck, zizmor, shellcheck of shell scripts, domain-leak and environment-access gates, extension syntax and tests |
+| | `quality-php` | Composer validate and audit, Pint, PHPStan (max + strict rules), Rector, Packman gates (manifest, public API, error codes, config schema) |
+| | `quality-rust` | rustfmt, clippy `-D warnings` (workspace and feature extremes), cargo-deny, cargo-machete |
+| Tests and builds | `php-tests` | Unit + PostgreSQL suites on PHP 8.4/PostgreSQL 17 (with coverage floors), 8.5/18 and 8.6/18 |
+| | `rust-tests` | `cargo test` on Linux and Windows (Windows also runs clippy over its platform code) |
+| | `rust-msrv`, `worker-build` | `cargo check` on the declared MSRV (1.94); release worker binaries for Linux and Windows |
+| Gate | `ci-gate` | The one required check: fails on any failed, cancelled or unexpectedly skipped job |
+
+Every action is pinned to a commit SHA and every service image to a digest; there are no
+scheduled runs and no Dependabot (dependency updates are manual). Deep checks run only on
+demand: `deep-checks.yml` repeats the PostgreSQL race suites and the Rust tests N times and runs
+Pest mutation testing over the task, lease and profile-sync code. Start it from the Actions tab,
+with `gh workflow run deep-checks.yml -f check=all -f flaky-runs=5`, or through the
+`deep-checks` input of `ci.yml` for a branch whose copy is not on `main` yet.
+
+Locally, with PHP 8.4 (`bin/php84`), a PostgreSQL test database (`PGSQL_*` variables) and the
+Rust toolchain from `worker/rust-toolchain.toml`:
+
+```sh
+make quality          # Composer, Pint, PHPStan, Rector, Packman gates, leak/env gates, CI contract
+make test             # Rust tests and lint, extension tests, PHP unit tests, gates
+make php-test-pg      # PostgreSQL suites
+make coverage-floors  # full suite with pcov, then the floors in tests/coverage-floors.json
+make ci-lint          # CI contract, actionlint and zizmor (offline)
+```
+
+Coverage floors only move up: a floor two or more points below its measurement fails the job
+until it is raised. Improvement proposals that are out of scope for routine changes live in
+[QUALITY-PROPOSALS.md](QUALITY-PROPOSALS.md).
