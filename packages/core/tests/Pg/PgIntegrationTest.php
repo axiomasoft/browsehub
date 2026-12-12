@@ -5,11 +5,14 @@ declare(strict_types=1);
 use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Application\Tasks\TaskQueueService;
+use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Tasks\TaskLeaseGate;
+use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\Support\PgTestCase;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
 use BrowseHub\Domain\Dto\StagedArtifact;
+use BrowseHub\Domain\Dto\StoredArtifact;
 use BrowseHub\Domain\Enums\OperationKind;
 use BrowseHub\Domain\Enums\TaskStatus;
 use BrowseHub\Domain\Enums\TransferMode;
@@ -170,6 +173,51 @@ it('rejects uploads if the owner became ineligible after claim or while staging'
         ->and($repo->findById($task->id)?->status)->toBe(TaskStatus::Leased)
         ->and($repo->findById($task->id)?->artifact_ref)->toBeNull();
 });
+
+it('attributes lifecycle events to the last lease without retaining an assignment', function (bool $upload): void {
+    $observer = new class implements TaskLifecycleObserver
+    {
+        public ?Task $event = null;
+
+        public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void {}
+
+        public function onUploaded(Task $task, StoredArtifact $artifact): void
+        {
+            $this->event = $task;
+        }
+
+        public function onFailed(Task $task, string $errorCode, ?string $detail): void
+        {
+            $this->event = $task;
+        }
+
+        public function onConsumed(Task $task): void {}
+    };
+    $repo = new TaskRepository($this->db, app(TasksOptions::class), new LocksOptions, app(ControlOutbox::class), observer: $observer);
+    $queue = app(TaskQueueService::class);
+    $id = app(WorkstationSyncService::class)->registerWorkstation('ws-attribution', 'pool-alpha')['workstation_id'];
+    $task = $this->db->transaction(static fn () => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'observer-test',
+        consumerRef: 'work-1',
+        idempotencyKey: 'event-1',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/files/report.pdf',
+        routePoolKey: 'pool-alpha',
+    ))->task);
+    expect($repo->claimNext($id, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->id)->toBe($task->id);
+    if ($upload) {
+        $staged = new StagedArtifact('bh-pg-tests/tmp/upload-1', hash('sha256', 'x'), 1, 'report.pdf', 'application/pdf');
+        $result = $repo->markUploaded($task->id, $id, 'p01', 1, $staged, TransferMode::BrowserDownload->value);
+        expect($result['outcome'])->toBe('uploaded')->and($result['task']->assigned_workstation_id)->toBeNull();
+    } else {
+        expect($repo->markFailed($task->id, $id, 'p01', 1, 'timeout', null, false)['outcome'])->toBe('failed');
+    }
+    expect($observer->event?->assigned_workstation_id)->toBe($id)
+        ->and($observer->event?->assigned_profile_name)->toBe('p01')
+        ->and($observer->event?->status)->toBe($upload ? TaskStatus::Uploaded : TaskStatus::Failed)
+        ->and($repo->findById($task->id)?->assigned_workstation_id)->toBeNull()
+        ->and($repo->findById($task->id)?->assigned_profile_name)->toBeNull();
+})->with([false, true]);
 
 it('fences expired attempts after grace and still accepts late arrivals within grace', function (): void {
     $repo = app(TaskRepository::class);

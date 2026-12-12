@@ -377,7 +377,7 @@ final readonly class TaskRepository
             }
 
             $fresh = $this->findById($taskId) ?? $lockedTask;
-            $this->observer?->onUploaded($fresh, $stored);
+            $this->observer?->onUploaded($this->observerSnapshot($fresh, $lockedTask), $stored);
 
             return [
                 'outcome' => 'uploaded',
@@ -466,7 +466,7 @@ final readonly class TaskRepository
             $fresh = $this->findById($taskId) ?? $lockedTask;
 
             if ($nextStatus === TaskStatus::Failed->value) {
-                $this->observer?->onFailed($fresh, $errorCode, $detail);
+                $this->observer?->onFailed($this->observerSnapshot($fresh, $lockedTask), $errorCode, $detail);
             } else {
                 $this->outbox->workAvailable($fresh->route_pool_key);
             }
@@ -770,7 +770,7 @@ final readonly class TaskRepository
                 $becameFailed = true;
                 $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
                 $fresh = $this->findById($taskId) ?? $lockedTask;
-                $this->observer?->onFailed($fresh, 'lease_attempts_exhausted', $detail);
+                $this->observer?->onFailed($this->observerSnapshot($fresh, $lockedTask), 'lease_attempts_exhausted', $detail);
 
                 return true;
             });
@@ -877,6 +877,16 @@ final readonly class TaskRepository
 
         $this->db->statement("SET LOCAL lock_timeout = '{$this->locksOptions->lockTimeout}'");
         $this->db->statement("SET LOCAL statement_timeout = '{$this->locksOptions->statementTimeout}'");
+    }
+
+    /** Only the event carries the completed lease identity. The persisted and returned rows stay unassigned. */
+    private function observerSnapshot(Task $fresh, Task $locked): Task
+    {
+        $event = clone $fresh;
+        $event->assigned_workstation_id = $locked->assigned_workstation_id;
+        $event->assigned_profile_name = $locked->assigned_profile_name;
+
+        return $event;
     }
 
     private function hydrateTask(object $row): Task
