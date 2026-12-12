@@ -1,0 +1,7 @@
+# zizmor runs in the repository quality gate with the default persona; any finding fails it.
+rules:
+  # BrowseHub is checked out under browsehub/ next to its Packman and Proxyma path repositories,
+  # so PHP jobs use the local action ./browsehub/.github/actions/prepare-php. A local path cannot
+  # point at another repository, and scripts/ci-contract.py pins every remote action by SHA.
+  self-repository:
+    disable: true

@@ -1,0 +1,495 @@
+name: CI
+
+# Job graph: `changes` scopes branch pushes by path; three fast quality gates (repository
+# hygiene, PHP static checks, Rust static checks) run first; tests and builds fan out in
+# parallel behind the gate they depend on; `ci-gate` closes the graph and is the one check to
+# require on main. Deep checks (repeated race suites, mutation testing) never run on a push:
+# start deep-checks.yml by hand, or this workflow with the `deep-checks` input. See README, "CI".
+on:
+  # Every branch push runs CI on its head commit, which also reports to an open pull request,
+  # so there is no separate pull_request trigger running the same graph twice.
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      deep-checks:
+        description: 'Also run deep checks from this ref: none, all, flaky, mutation'
+        type: choice
+        options: [none, all, flaky, mutation]
+        default: none
+      flaky-runs:
+        description: 'Repeats of the race-sensitive suites when deep checks run (1-50)'
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+
+concurrency:
+  # A deep-checks dispatch must not cancel the plain CI run of the same ref, and vice versa;
+  # main keeps every run so each merged commit gets a complete result.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.deep-checks || 'none' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PACKMAN_REF: 3acb1e0d95488d493919d2d20ea7d73b07c1dfc6
+  PROXYMA_REF: 68e3c896b906815b63b72ee7068133ee5a10c29c
+  COMPOSER_CACHE_DIR: /tmp/composer-cache
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: short
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      php: ${{ steps.areas.outputs.php }}
+      rust: ${{ steps.areas.outputs.rust }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Branch pushes are compared with their merge base on main; main and manual runs test
+      # everything. CI plumbing (.github, scripts, Makefile) counts as every area.
+      - name: Detect changed areas
+        id: filter
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          base: main
+          filters: |
+            shared:
+              - '.github/**'
+              - 'scripts/**'
+              - 'Makefile'
+            php:
+              - 'packages/**'
+              - 'composer.json'
+              - 'composer.lock'
+              - 'phpstan.neon'
+              - 'phpunit.xml'
+              - 'pint.json'
+              - 'rector.php'
+              - 'packman.json'
+              - 'tests/coverage-floors.json'
+            rust:
+              - 'worker/crates/**'
+              - 'worker/tests/fixtures/**'
+              - 'worker/Cargo.toml'
+              - 'worker/Cargo.lock'
+              - 'worker/deny.toml'
+              - 'worker/rust-toolchain.toml'
+
+      - name: Resolve areas
+        id: areas
+        env:
+          SCOPED: ${{ steps.filter.conclusion == 'success' }}
+          SHARED: ${{ steps.filter.outputs.shared }}
+          PHP: ${{ steps.filter.outputs.php }}
+          RUST: ${{ steps.filter.outputs.rust }}
+        run: |
+          set -euo pipefail
+          if [ "$SCOPED" != true ] || [ "$SHARED" = true ]; then
+            PHP=true
+            RUST=true
+          fi
+          echo "php=${PHP:-false}" >> "$GITHUB_OUTPUT"
+          echo "rust=${RUST:-false}" >> "$GITHUB_OUTPUT"
+          echo "areas: php=${PHP:-false} rust=${RUST:-false}"
+
+  quality-repo:
+    name: Quality / repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: CI contract and tool tests
+        run: |
+          python3 -B scripts/ci-contract.py
+          python3 -B -m unittest discover -s tests/ci -p 'test_*.py'
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+
+      # actionlint also runs shellcheck (preinstalled on the runner) over every run: block.
+      - name: actionlint
+        run: '"$RUNNER_TEMP/actionlint" -color'
+
+      # Workflow security audit (template injection, credential persistence, impostor commits,
+      # known-vulnerable actions). The action installs a hash-locked zizmor; any finding fails.
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1
+          inputs: .github
+          config: .github/zizmor.yml
+          advanced-security: false
+          annotations: true
+
+      - name: shellcheck
+        run: shellcheck --severity=warning bin/php84 worker/packaging/*.sh
+
+      - name: Domain leak gate and environment access gate
+        run: |
+          make leak-gate
+          make env-grep
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 'lts/*'
+          package-manager-cache: false
+
+      - name: Extension syntax and tests
+        run: |
+          set -euo pipefail
+          for file in worker/extension/*.js worker/extension/*.mjs worker/tests/*.mjs; do
+            node --check "$file"
+          done
+          make ext-test
+
+  quality-php:
+    name: Quality / PHP static analysis and API gates
+    needs: changes
+    if: needs.changes.outputs.php == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout BrowseHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: browsehub
+          persist-credentials: false
+
+      - name: Prepare PHP
+        uses: ./browsehub/.github/actions/prepare-php
+
+      - name: Validate Composer manifests
+        working-directory: browsehub
+        run: |
+          composer validate --no-check-publish
+          for package in core filament proxyma-bridge; do
+            composer validate --no-check-publish --working-dir="packages/$package"
+          done
+
+      - name: Composer audit
+        working-directory: browsehub
+        run: composer audit --locked
+
+      - name: Pint
+        working-directory: browsehub
+        run: composer lint:check
+
+      - name: PHPStan (max, strict rules)
+        working-directory: browsehub
+        run: composer analyse
+
+      - name: Rector
+        working-directory: browsehub
+        run: composer refactor:check
+
+      - name: Packman gates (manifest, public API, error codes, config schema)
+        working-directory: browsehub
+        env:
+          DB_CONNECTION: pgsql
+        run: |
+          composer gate
+          composer php-api
+          composer error-codes
+          composer config-schema
+
+  quality-rust:
+    name: Quality / Rust lint and supply chain
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup reads worker/rust-toolchain.toml, so every job builds with the pinned toolchain.
+      - name: Install the pinned Rust toolchain
+        working-directory: worker
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: worker
+          key: quality
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: rustfmt
+        working-directory: worker
+        run: cargo fmt --all --check
+
+      - name: clippy (workspace, all targets)
+        working-directory: worker
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Feature-gated driver modules must build alone too.
+      - name: clippy (browsehub-core feature extremes)
+        working-directory: worker
+        run: |
+          cargo clippy -p browsehub-core --all-targets --locked --no-default-features -- -D warnings
+          cargo clippy -p browsehub-core --all-targets --locked --all-features -- -D warnings
+
+      - name: Install cargo-deny and cargo-machete
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
+
+      - name: cargo-deny (advisories, licenses, bans, sources)
+        working-directory: worker
+        run: cargo deny --locked check
+
+      - name: cargo-machete (unused dependencies)
+        working-directory: worker
+        run: cargo machete
+
+  php-tests:
+    name: Tests / PHP ${{ matrix.php }}, PostgreSQL ${{ matrix.pg }}
+    needs: [changes, quality-repo, quality-php]
+    if: needs.changes.outputs.php == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The supported floor gets the oldest PostgreSQL and the measured coverage run.
+          - php: "8.4"
+            pg: "17"
+            image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+            coverage: pcov
+          - php: "8.5"
+            pg: "18"
+            image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+            coverage: none
+          - php: "8.6"
+            pg: "18"
+            image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+            coverage: none
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: browsehub_test
+          POSTGRES_PASSWORD: browsehub-test-only
+          POSTGRES_DB: browsehub_test
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U browsehub_test -d browsehub_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      PGSQL_HOST: 127.0.0.1
+      PGSQL_PORT: "5432"
+      PGSQL_DATABASE: browsehub_test
+      PGSQL_USERNAME: browsehub_test
+      PGSQL_PASSWORD: browsehub-test-only
+    steps:
+      - name: Checkout BrowseHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: browsehub
+          persist-credentials: false
+
+      - name: Prepare PHP
+        uses: ./browsehub/.github/actions/prepare-php
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: ${{ matrix.coverage }}
+
+      - name: Unit and PostgreSQL suites
+        if: matrix.coverage == 'none'
+        working-directory: browsehub
+        run: |
+          mkdir -p build/junit
+          vendor/bin/pest --log-junit build/junit/tests.xml
+
+      - name: Unit and PostgreSQL suites with coverage
+        if: matrix.coverage == 'pcov'
+        working-directory: browsehub
+        run: |
+          mkdir -p build/junit build/coverage
+          vendor/bin/pest --log-junit build/junit/tests.xml --coverage-clover build/coverage/clover.xml
+
+      - name: Coverage floors
+        if: matrix.coverage == 'pcov'
+        working-directory: browsehub
+        run: python3 -B scripts/coverage-floors.py build/coverage/clover.xml --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: php-tests-${{ matrix.php }}-pg${{ matrix.pg }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            browsehub/build/junit/
+            browsehub/build/coverage/clover.xml
+
+  rust-tests:
+    name: Tests / Rust (${{ matrix.os }})
+    needs: [changes, quality-repo, quality-rust]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup reads worker/rust-toolchain.toml, so every job builds with the pinned toolchain.
+      - name: Install the pinned Rust toolchain
+        working-directory: worker
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: worker
+          key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # DPAPI, job objects and the named-pipe control channel compile only on Windows, so the
+      # Linux quality gate cannot lint them; Windows runs clippy before its tests.
+      - name: clippy (Windows-only code)
+        if: runner.os == 'Windows'
+        working-directory: worker
+        run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
+
+      - name: cargo test
+        working-directory: worker
+        run: cargo test --workspace --locked
+
+  rust-msrv:
+    name: Build / Rust MSRV 1.94
+    needs: [changes, quality-rust]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-version = "1.94" in both crates is the floor sqlx 0.9 sets; checking it keeps the
+      # declared MSRV honest while the pinned toolchain moves on.
+      - name: Install Rust 1.94
+        run: rustup toolchain install 1.94 --profile minimal --no-self-update
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: worker
+          key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo check (MSRV)
+        working-directory: worker
+        run: cargo +1.94 check --workspace --all-targets --locked
+
+  worker-build:
+    name: Build / worker release (${{ matrix.os }})
+    needs: [changes, quality-rust]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup reads worker/rust-toolchain.toml, so every job builds with the pinned toolchain.
+      - name: Install the pinned Rust toolchain
+        working-directory: worker
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: worker
+          key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo build --release
+        working-directory: worker
+        run: cargo build --release --locked -p browsehub-worker
+
+      - name: Upload worker binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browsehub-worker-${{ runner.os }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            worker/target/release/browsehub-worker
+            worker/target/release/browsehub-worker.exe
+
+  # GitHub dispatches only workflows that exist on the default branch, so a branch that adds or
+  # changes deep-checks.yml runs its own copy through this job. Not part of the gate.
+  deep-checks:
+    name: Deep checks
+    if: github.event_name == 'workflow_dispatch' && inputs.deep-checks != 'none'
+    uses: ./.github/workflows/deep-checks.yml
+    with:
+      check: ${{ inputs.deep-checks }}
+      flaky-runs: ${{ inputs.flaky-runs }}
+
+  # The one check to require on main. A job may be skipped only when `changes` scoped its area
+  # out; any failure, cancellation or unexpected skip fails the gate.
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [changes, quality-repo, quality-php, quality-rust, php-tests, rust-tests, rust-msrv, worker-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every required job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          PHP: ${{ needs.changes.outputs.php }}
+          RUST: ${{ needs.changes.outputs.rust }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e --arg php "$PHP" --arg rust "$RUST" '
+            def required: if test("php") then $php == "true"
+              elif test("rust|worker") then $rust == "true"
+              else true end;
+            to_entries | all(.value.result == "success"
+              or (.value.result == "skipped" and (.key | required | not)))' <<< "$NEEDS" > /dev/null
