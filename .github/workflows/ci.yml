@@ -190,9 +190,12 @@ jobs:
             composer validate --no-check-publish --working-dir="packages/$package"
           done
 
+      # Any security advisory against composer.lock fails. Abandoned packages are listed but do
+      # not fail: the only one, symplify/rule-doc-generator-contracts, is pulled in by the dev
+      # tool driftingly/rector-laravel and has no replacement (QUALITY-PROPOSALS.md, item 7).
       - name: Composer audit
         working-directory: browsehub
-        run: composer audit --locked
+        run: composer audit --locked --abandoned=report
 
       - name: Pint
         working-directory: browsehub

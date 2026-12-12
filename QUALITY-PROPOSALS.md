@@ -53,3 +53,11 @@ DPAPI, job objects and the named-pipe control channel compile only on Windows, s
 and tested only by the Windows CI jobs. Proposal: a `cargo xwin`/`x86_64-pc-windows-msvc`
 `cargo check` target in the Makefile so Linux developers catch Windows build breaks before
 pushing.
+
+## 7. Abandoned transitive dev dependency
+
+`composer audit` reports `symplify/rule-doc-generator-contracts` as abandoned without a
+replacement. It comes only from the dev tool `driftingly/rector-laravel`, so CI runs the audit
+with `--abandoned=report` (advisories still fail). Proposal: drop the CI exception once
+rector-laravel releases without the dependency, or remove rector-laravel if its Laravel rules are
+not used by `rector.php`.
