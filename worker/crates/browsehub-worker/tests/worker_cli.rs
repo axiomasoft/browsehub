@@ -115,7 +115,11 @@ async fn daemon_once_fetches_browsehub_v1_config_with_protocol_header() {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        reader.into_inner().write_all(reply.as_bytes()).await.unwrap();
+        reader
+            .into_inner()
+            .write_all(reply.as_bytes())
+            .await
+            .unwrap();
     });
 
     let db_clone = db.clone();

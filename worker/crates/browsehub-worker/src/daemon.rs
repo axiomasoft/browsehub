@@ -348,7 +348,11 @@ pub(crate) fn sanitize_fail_detail(msg: &str) -> String {
 }
 
 fn parse_retry_after(res: &reqwest::Response) -> Option<Duration> {
-    let raw = res.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let raw = res
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
     let secs = raw.trim().parse::<u64>().ok()?;
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
@@ -541,6 +545,8 @@ async fn handle_local_client(stream: local_control::ServerStream, runtime: Arc<D
                     "pid": std::process::id(),
                     "ingest_port": runtime.ingest.port(),
                 })
+            } else if req["cdp_status"] == true {
+                cdp_status(&runtime).await
             } else if let Some(profile) = req["local_proxy"].as_str() {
                 let guard = runtime.shared.read().await;
                 if let Some(info) = guard.local_ports.get(profile) {
@@ -668,6 +674,29 @@ async fn handle_local_client(stream: local_control::ServerStream, runtime: Arc<D
     payload.push(b'\n');
     let _ = tokio::time::timeout(SOCK_WRITE_TIMEOUT, write_half.write_all(&payload)).await;
     let _ = write_half.shutdown().await;
+}
+
+// Only the daemon owns the live browser. Never return the proxy configuration itself.
+async fn cdp_status(runtime: &DaemonRuntime) -> Value {
+    let Some(driver) = runtime.drivers.get(DriverKind::ChromiumCdp) else {
+        return Value::Null;
+    };
+    let mut checks = driver.doctor_checks(&runtime.db_path).await;
+    if let Some(live) = checks["live_profiles"].as_array_mut() {
+        // The daemon can receive a new generation before the driver has applied it.
+        let state = runtime.shared.read().await;
+        live.retain(|entry| {
+            let Some(name) = entry["profile"].as_str() else {
+                return false;
+            };
+            state.profile_drivers.get(name) == Some(&DriverKind::ChromiumCdp)
+                && state.local_ports.get(name).is_some_and(|binding| {
+                    matches!(binding.mode.as_str(), "proxy" | "direct")
+                        && binding.generation.as_deref() == entry["generation"].as_str()
+                })
+        });
+    }
+    checks
 }
 
 async fn handle_profile_start(
@@ -1122,7 +1151,11 @@ pub fn resolve_tier2_path_contained(downloads_root: &Path, relative_path: &str) 
     Ok(canon_file)
 }
 
-fn resolve_tier2_job_file(downloads_root: &Path, relative_path: &str, job_id: &str) -> Result<PathBuf> {
+fn resolve_tier2_job_file(
+    downloads_root: &Path,
+    relative_path: &str,
+    job_id: &str,
+) -> Result<PathBuf> {
     if let Ok(found) = resolve_tier2_path_contained(downloads_root, relative_path) {
         return Ok(found);
     }
@@ -1665,7 +1698,10 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
     }
 }
 
-fn try_rename_to_private_staging(src: &Path, dst: &Path) -> std::result::Result<(), (bool, String)> {
+fn try_rename_to_private_staging(
+    src: &Path,
+    dst: &Path,
+) -> std::result::Result<(), (bool, String)> {
     let _ = fs::remove_file(dst);
     match fs::rename(src, dst) {
         Ok(()) => {
@@ -1791,7 +1827,9 @@ async fn run_tier2_upload_task(
             profile_bg.clone(),
             server_lease_attempt_bg,
             err_code.to_string(),
-            Some(format!("tier2 payload rejected by ChallengeDetector ({err_code})")),
+            Some(format!(
+                "tier2 payload rejected by ChallengeDetector ({err_code})"
+            )),
             true,
             false,
         )
@@ -2292,7 +2330,9 @@ async fn reconcile_profile_preferences_if_stopped(
         }
         Err(err) => {
             prefs_blocked_while_running.insert(profile_name.to_string());
-            eprintln!("[daemon][WARN] Preferences reconciliation skipped for '{profile_name}': {err}");
+            eprintln!(
+                "[daemon][WARN] Preferences reconciliation skipped for '{profile_name}': {err}"
+            );
         }
     }
 }
@@ -2394,7 +2434,10 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
         let response = state
             .runtime
             .control_client
-            .get(format!("{}/api/browsehub/v1/config", state.runtime.base_url))
+            .get(format!(
+                "{}/api/browsehub/v1/config",
+                state.runtime.base_url
+            ))
             .header(reqwest::header::AUTHORIZATION, auth_header.as_str())
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::USER_AGENT, protocol::user_agent())
@@ -2812,11 +2855,8 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
                 .unwrap_or_default()
                 .to_string();
             let applied_gen = st["applied_generation"].as_str().map(str::to_string);
-            let fingerprint = serde_json::to_string(&json!([
-                applied_gen,
-                effective_status,
-                effective_error
-            ]))?;
+            let fingerprint =
+                serde_json::to_string(&json!([applied_gen, effective_status, effective_error]))?;
             if state.sent_acks.get(profile) == Some(&fingerprint) {
                 continue;
             }
@@ -2909,11 +2949,7 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
     }
 
     let effective_rpk = route_pool_key.as_deref().unwrap_or("direct");
-    if route_pool_key.is_some()
-        || incoming_profiles
-            .iter()
-            .any(|item| item.mode == "direct")
-    {
+    if route_pool_key.is_some() || incoming_profiles.iter().any(|item| item.mode == "direct") {
         for item in incoming_profiles {
             let profile_name = item.profile_name.as_str();
             let connected = connected_map.get(profile_name).copied().unwrap_or(false);
@@ -3043,14 +3079,11 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
             let max_bytes = task.max_bytes.max(1);
             let operation_kind = task.operation_kind.clone();
             let allow_html = task.allow_html;
-            let cp_key = task
-                .challenge_profile_key
-                .as_deref()
-                .or_else(|| {
-                    profile_default_challenge
-                        .get(profile_name)
-                        .and_then(|o| o.as_deref())
-                });
+            let cp_key = task.challenge_profile_key.as_deref().or_else(|| {
+                profile_default_challenge
+                    .get(profile_name)
+                    .and_then(|o| o.as_deref())
+            });
             let challenge_profile = resolve_challenge_profile(challenge_profiles, cp_key);
             let detector = Arc::new(
                 ChallengeDetector::from_profile(&challenge_profile)

@@ -28,6 +28,10 @@ use Proxyma\Domain\Execution\Uuid;
 use Proxyma\Domain\Policy\TenantKey;
 use Psr\Log\NullLogger;
 
+it('loads the required catalog contract in the bridge', function (): void {
+    expect(interface_exists(CatalogQueries::class))->toBeTrue();
+});
+
 it('has zero imports of Proxyma\\Infrastructure\\* in browsehub-proxyma-bridge', function (): void {
     $srcDir = dirname(__DIR__, 2).'/src';
     $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($srcDir));

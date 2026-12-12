@@ -37,7 +37,10 @@ final class BrowseHubWorkstationCommand extends Command
 
     public function handle(WorkstationSyncService $sync, RouteCatalogUiProvider $catalog): int
     {
-        $action = $this->argument('action');
+        $action = $this->input->getArgument('action');
+        if (! is_string($action)) {
+            return $this->failWith('A workstation action is required.', self::INVALID);
+        }
 
         try {
             return match ($action) {
@@ -64,7 +67,7 @@ final class BrowseHubWorkstationCommand extends Command
 
     private function handleRegister(WorkstationSyncService $sync, RouteCatalogUiProvider $catalog): int
     {
-        $name = trim((string) $this->option('name'));
+        $name = $this->trimmedOption('name');
         if ($name === '') {
             return $this->failWith('--name is required for register.', self::INVALID);
         }
@@ -87,8 +90,8 @@ final class BrowseHubWorkstationCommand extends Command
     private function handleBind(WorkstationSyncService $sync): int
     {
         $workstation = $this->requireWorkstationUuid('bind');
-        $profile = trim((string) $this->option('profile'));
-        $route = trim((string) $this->option('route'));
+        $profile = $this->trimmedOption('profile');
+        $route = $this->trimmedOption('route');
         if ($workstation === null || $profile === '' || $route === '') {
             return $this->failWith('--workstation, --profile and --route are required for bind.', self::INVALID);
         }
@@ -122,7 +125,7 @@ final class BrowseHubWorkstationCommand extends Command
     private function handleUnbind(WorkstationSyncService $sync): int
     {
         $workstation = $this->requireWorkstationUuid('unbind');
-        $profile = trim((string) $this->option('profile'));
+        $profile = $this->trimmedOption('profile');
         if ($workstation === null || $profile === '') {
             return $this->failWith('--workstation and --profile are required for unbind.', self::INVALID);
         }
@@ -208,7 +211,7 @@ final class BrowseHubWorkstationCommand extends Command
             return self::INVALID;
         }
 
-        $driver = trim((string) $this->option('driver'));
+        $driver = $this->trimmedOption('driver');
         if ($driver === '' || DriverKind::tryFrom($driver) === null) {
             return $this->failWith('--driver must be one of: '.implode(', ', DriverKind::values()), self::INVALID);
         }
@@ -234,9 +237,16 @@ final class BrowseHubWorkstationCommand extends Command
         return self::SUCCESS;
     }
 
+    private function trimmedOption(string $name): string
+    {
+        $value = $this->option($name);
+
+        return is_string($value) ? trim($value) : '';
+    }
+
     private function requireWorkstationUuid(string $action): ?string
     {
-        $workstation = trim((string) $this->option('workstation'));
+        $workstation = $this->trimmedOption('workstation');
         if ($workstation === '') {
             $this->error("--workstation is required for {$action}.");
 

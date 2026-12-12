@@ -1,7 +1,7 @@
 mod daemon;
 
 use anyhow::{Context, Result, bail, ensure};
-use browsehub_core::{driver, env, os, profiles, state_db};
+use browsehub_core::{driver, env, local_control, os, profiles, state_db};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -314,14 +314,40 @@ async fn main() -> Result<()> {
                     }),
                 );
                 if selected_driver == Some(driver::DriverKind::ChromiumCdp) {
-                    let cdp_ok = obj["drivers"]["chromium_cdp"]["binary_exists"]
-                        .as_bool()
-                        .unwrap_or(false);
-                    let sync_ok = obj.get("checks").is_some_and(|checks| {
-                        checks["sync_agent_running"].as_bool() == Some(true)
-                            && checks["maintenance_hold"].as_bool() == Some(false)
-                    });
-                    obj.insert("ready".to_string(), json!(cdp_ok && sync_ok));
+                    let live = local_control::query(
+                        &path,
+                        &json!({"cdp_status": true}),
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let bindings = profiles::proxy_status(&mut db).await?;
+                    let ready_profiles = ready_cdp_profiles(&live, &bindings);
+                    let running = live["live_profiles"].as_array().map_or(0, Vec::len);
+                    let sync_ok = obj["checks"]["sync_agent_running"] == true
+                        && obj["checks"]["maintenance_hold"] != true;
+                    if live.is_object() {
+                        obj.get_mut("drivers").unwrap()["chromium_cdp"] = live;
+                    }
+                    // Extension connectivity is a separate MV3 diagnostic.
+                    for key in ["issues", "warnings", "profile_issues"] {
+                        let old = obj.remove(key).unwrap_or_else(|| json!([]));
+                        obj.get_mut("drivers").unwrap()["yandex_mv3"][key] = old;
+                        obj.insert(key.to_string(), json!([]));
+                    }
+                    let ready = sync_ok && !ready_profiles.is_empty();
+                    if !ready {
+                        obj.insert(
+                            "issues".into(),
+                            json!(["No live synchronized Chromium CDP profile reported by daemon"]),
+                        );
+                    }
+                    let checks = obj.get_mut("checks").unwrap();
+                    checks["profiles_ready"] = json!(ready_profiles.len());
+                    checks["profiles_running"] = json!(running);
+                    checks["profiles_connected"] = json!(running);
+                    checks["cdp_ready_profiles"] = json!(ready_profiles);
+                    obj.insert("ready".to_string(), json!(ready));
                 }
             }
             let ready = report["ready"].as_bool().unwrap_or(false);
@@ -353,4 +379,58 @@ async fn main() -> Result<()> {
     };
     println!("{result}");
     Ok(())
+}
+
+fn ready_cdp_profiles(live: &Value, bindings: &Value) -> Vec<String> {
+    if live["driver"] != "chromium_cdp"
+        || live["binary_exists"] != true
+        || live["shard_alive"] != true
+        || live["shard_pid"].as_u64().unwrap_or_default() == 0
+    {
+        return Vec::new();
+    }
+    let mut names: Vec<_> = bindings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|binding| {
+            let name = binding["profile"].as_str()?;
+            let generation = binding["desired_generation"].as_str()?;
+            (matches!(binding["mode"].as_str(), Some("proxy" | "direct"))
+                && binding["apply_status"] == "applied"
+                && !generation.is_empty()
+                && binding["applied_generation"] == generation
+                && live["live_profiles"]
+                    .as_array()?
+                    .iter()
+                    .any(|entry| entry["profile"] == name && entry["generation"] == generation))
+            .then(|| name.to_owned())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+    #[test]
+    fn readiness_requires_a_live_matching_applied_profile() {
+        let mut live = json!({"driver":"chromium_cdp","binary_exists":true,"shard_alive":true,"shard_pid":42,
+            "live_profiles":[{"profile":"fixture","generation":"b1"}]});
+        let mut rows = json!([{"profile":"fixture","mode":"direct","apply_status":"applied","desired_generation":"b1","applied_generation":"b1"}]);
+        assert_eq!(ready_cdp_profiles(&live, &rows), ["fixture"]);
+        rows[0]["applied_generation"] = json!("b0");
+        assert!(ready_cdp_profiles(&live, &rows).is_empty());
+        rows[0]["applied_generation"] = json!("b1");
+        live["live_profiles"][0]["generation"] = json!("b0");
+        assert!(ready_cdp_profiles(&live, &rows).is_empty());
+        live["live_profiles"][0]["generation"] = json!("b1");
+        live["shard_pid"] = Value::Null;
+        assert!(ready_cdp_profiles(&live, &rows).is_empty());
+        live["shard_pid"] = json!(42);
+        live["shard_alive"] = json!(false);
+        assert!(ready_cdp_profiles(&live, &rows).is_empty());
+        assert!(ready_cdp_profiles(&Value::Null, &rows).is_empty());
+    }
 }

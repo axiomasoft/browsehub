@@ -333,11 +333,11 @@ final readonly class WorkstationSyncService
             return ['eligible' => false, 'reason' => 'blocked', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
         }
 
-        if ($binding->applied_generation === null || $this->compareGenerations($binding->applied_generation, $descriptor['generation']) < 0) {
+        if ($binding->desired_generation !== $descriptor['generation'] || $binding->applied_generation !== $descriptor['generation']) {
             return ['eligible' => false, 'reason' => 'not_applied', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
         }
 
-        if ($requestAppliedGeneration !== null && $this->compareGenerations($requestAppliedGeneration, $descriptor['generation']) < 0) {
+        if ($requestAppliedGeneration !== null && $requestAppliedGeneration !== $descriptor['generation']) {
             return ['eligible' => false, 'reason' => 'stale_applied_generation', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
         }
 
@@ -607,14 +607,16 @@ final readonly class WorkstationSyncService
                     return false;
                 }
 
+                // Numeric tuples order revisions but do not distinguish mode suffixes.
+                if ($status === 'applied' && ($appliedGen !== $rowDesired || $this->isBlockedGeneration($rowDesired))) {
+                    return false;
+                }
+
                 $matchesBlocked = $appliedGen !== null
                     && $this->isBlockedGeneration($rowDesired)
                     && $appliedGen === $rowDesired;
 
                 if (! $matchesBlocked) {
-                    if ($this->isBlockedGeneration($rowDesired) && $status === 'applied') {
-                        return false;
-                    }
                     if ($appliedGen !== null && $currentApplied !== null && $this->compareGenerations($appliedGen, $currentApplied) < 0) {
                         return false;
                     }

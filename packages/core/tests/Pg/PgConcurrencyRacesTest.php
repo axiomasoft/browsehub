@@ -856,7 +856,7 @@ it('race (f): claimNext with TaskLeaseGate::applyClaimFilter does not lock owner
         ->and($taskNowaitLocked)->toBeTrue();
 });
 
-it('race (g): claims distinct tasks across two concurrent TaskRepository::claimNext() connections under advisory barrier', function (): void {
+it('race (g): claims at most one task per workstation profile under advisory barrier', function (bool $sameProfile): void {
     $sync = app(WorkstationSyncService::class);
     $queue = app(TaskQueueService::class);
 
@@ -889,7 +889,7 @@ it('race (g): claims distinct tasks across two concurrent TaskRepository::claimN
     $barrier->prepare('SELECT pg_advisory_lock(hashtextextended(?, 0))')->execute([$barrierKey]);
 
     $w1 = runPgRaceWorker($this, ['mode' => 'claim_next', 'app' => 'race-g1', 'pool' => 'pool-alpha', 'ws' => $ws1['workstation_id'], 'profile' => 'p01', 'barrier_key' => $barrierKey]);
-    $w2 = runPgRaceWorker($this, ['mode' => 'claim_next', 'app' => 'race-g2', 'pool' => 'pool-alpha', 'ws' => $ws2['workstation_id'], 'profile' => 'p02', 'barrier_key' => $barrierKey]);
+    $w2 = runPgRaceWorker($this, ['mode' => 'claim_next', 'app' => 'race-g2', 'pool' => 'pool-alpha', 'ws' => $sameProfile ? $ws1['workstation_id'] : $ws2['workstation_id'], 'profile' => $sameProfile ? 'p01' : 'p02', 'barrier_key' => $barrierKey]);
 
     waitForAdvisoryBarrierWaiters($barrier, ['race-g1', 'race-g2'], 2);
     $barrier->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([$barrierKey]);
@@ -901,11 +901,20 @@ it('race (g): claims distinct tasks across two concurrent TaskRepository::claimN
     $r2 = json_decode($w2->getOutput(), true, flags: JSON_THROW_ON_ERROR);
 
     expect($r1['status'])->toBe('ok')
-        ->and($r2['status'])->toBe('ok')
-        ->and($r1['claimed']['id'])->toBeIn([$t1, $t2])
+        ->and($r2['status'])->toBe('ok');
+    if ($sameProfile) {
+        $claims = array_values(array_filter([$r1['claimed'], $r2['claimed']]));
+        expect($claims)->toHaveCount(1)
+            ->and($claims[0]['id'])->toBeIn([$t1, $t2])
+            ->and($this->db->table('bh_tasks')->where('status', 'pending')->count())->toBe(1);
+
+        return;
+    }
+
+    expect($r1['claimed']['id'])->toBeIn([$t1, $t2])
         ->and($r2['claimed']['id'])->toBeIn([$t1, $t2])
         ->and($r1['claimed']['id'])->not->toBe($r2['claimed']['id']);
-});
+})->with(['different profiles' => false, 'same profile' => true]);
 
 it('race (h): keeps ControlOutbox dual-namespace writes inside transaction and invisible before commit', function (): void {
     $sync = app(WorkstationSyncService::class);

@@ -27,12 +27,12 @@ use Packman\Doctor\Data\DoctorContext;
 use Packman\Doctor\Enums\Severity;
 use Packman\Panels\Data\Panel\PanelContext;
 use Packman\Panels\Data\Panel\PanelReference;
-use Proxyma\Contracts\Catalog\CatalogQueries;
 
 uses(CoreTestCase::class);
 
 it('boots browsehub-core cleanly without proxyma-core or filament peers', function (): void {
-    expect(interface_exists(CatalogQueries::class))->toBeTrue() // dev monorepo has proxyma-core, but core itself has 0 imports
+    $manifest = json_decode(file_get_contents(dirname(__DIR__, 2).'/composer.json'), true, flags: JSON_THROW_ON_ERROR);
+    expect(array_keys($manifest['require']))->not->toContain('axiomasoft/proxyma-core', 'axiomasoft/browsehub-proxyma-bridge', 'axiomasoft/browsehub-filament', 'filament/filament')
         ->and(app(ProxyProvider::class))->toBeInstanceOf(DirectProxyProvider::class)
         ->and(app(ArtifactStorage::class))->toBeInstanceOf(FlysystemArtifactStorage::class)
         ->and(app(BrowseHubCorePlugin::class)->manifest()->id)->toBe('axiomasoft.browsehub')

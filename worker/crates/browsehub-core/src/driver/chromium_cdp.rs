@@ -103,6 +103,17 @@ struct ProfileBindingState {
     last_error: Option<String>,
 }
 
+impl ProfileBindingState {
+    fn live_generation(&self) -> Option<&str> {
+        let bound = self.mode == "direct"
+            || (self.mode == "proxy" && self.local_proxy_port.is_some_and(|port| port > 0));
+        if !self.started || !bound || self.last_error.is_some() {
+            return None;
+        }
+        self.generation.as_deref().filter(|value| !value.is_empty())
+    }
+}
+
 impl Default for ProfileBindingState {
     fn default() -> Self {
         Self {
@@ -1589,15 +1600,24 @@ impl BrowserDriver for ChromiumCdpDriver {
                     _ => (false, None),
                 }
             };
-            let registered_profiles = {
+            let (registered_profiles, live_profiles) = {
                 let map = self.profiles.read().unwrap_or_else(|e| e.into_inner());
                 let mut names: Vec<String> = map.keys().cloned().collect();
                 names.sort();
-                names
+                let mut live = Vec::new();
+                if shard_alive {
+                    for name in &names {
+                        if let Some(generation) = map[name].live_generation() {
+                            live.push(json!({"profile": name, "generation": generation}));
+                        }
+                    }
+                }
+                (names, live)
             };
 
             json!({
                 "driver": DriverKind::ChromiumCdp.as_str(),
+                "live_profiles": live_profiles,
                 "binary_path": binary_path,
                 "binary_exists": binary_exists,
                 "spki_hashes_count": self.spki_hashes.len(),
@@ -1869,6 +1889,29 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn only_a_started_and_applied_profile_reports_a_generation() {
+        let mut profile = ProfileBindingState {
+            mode: "proxy".to_string(),
+            generation: Some("b2".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(profile.live_generation(), None);
+        profile.started = true;
+        assert_eq!(profile.live_generation(), None);
+        profile.local_proxy_port = Some(8080);
+        assert_eq!(profile.live_generation(), Some("b2"));
+        profile.last_error = Some("failed".to_string());
+        assert_eq!(profile.live_generation(), None);
+        profile.last_error = None;
+        profile.mode = "blocked".to_string();
+        assert_eq!(profile.live_generation(), None);
+        profile.mode = "direct".to_string();
+        assert_eq!(profile.live_generation(), Some("b2"));
+        profile.started = false;
+        assert_eq!(profile.live_generation(), None);
+    }
 
     #[test]
     fn finalize_downloaded_file_reports_typed_size_failures() {

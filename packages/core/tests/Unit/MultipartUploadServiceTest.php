@@ -19,6 +19,7 @@ use BrowseHub\Contracts\Challenges\PayloadValidator;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
 use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
+use BrowseHub\Contracts\Tasks\TaskLeaseGate;
 use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\CoreTestCase;
 use BrowseHub\Domain\Dto\CompletedMultipart;
@@ -42,7 +43,7 @@ use League\Flysystem\Filesystem;
 
 uses(CoreTestCase::class);
 
-function makeTaskRepoForMultipart(ConnectionInterface $db, ?ArtifactStorage $storage = null, ?TaskLifecycleObserver $observer = null): TaskRepository
+function makeTaskRepoForMultipart(ConnectionInterface $db, ?ArtifactStorage $storage = null, ?TaskLifecycleObserver $observer = null, ?TaskLeaseGate $gate = null): TaskRepository
 {
     $outbox = new ControlOutbox($db, new CentrifugoOptions(pushEnabled: false), Mockery::mock(ProxyProvider::class));
 
@@ -52,6 +53,7 @@ function makeTaskRepoForMultipart(ConnectionInterface $db, ?ArtifactStorage $sto
         locksOptions: new LocksOptions,
         outbox: $outbox,
         storage: $storage,
+        leaseGate: $gate,
         observer: $observer,
     );
 }
@@ -63,9 +65,15 @@ function makeSqliteTaskDb(): SQLiteConnection
 
     $connection = new class($pdo, ':memory:', '', ['name' => 'sqlite_mp']) extends SQLiteConnection
     {
-        public function selectOne($query, $bindings = [], $useReadPdo = true)
+        public function select($query, $bindings = [], $useReadPdo = true, array $fetchUsing = [])
         {
-            return parent::selectOne(str_replace(' FOR UPDATE', '', (string) $query), $bindings, $useReadPdo);
+            $sql = str_replace(
+                [' FOR UPDATE', 't.lease_until >= clock_timestamp() - make_interval(secs => ?)'],
+                ['', "unixepoch(t.lease_until) >= unixepoch('now') - ?"],
+                (string) $query,
+            );
+
+            return parent::select($sql, $bindings, $useReadPdo, $fetchUsing);
         }
     };
 
@@ -451,3 +459,43 @@ it('runs try/finally cleanupStaged and deletes staging when markUploaded throws 
     $supersededResult = $serviceSuperseded->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
     expect($supersededResult['outcome'])->toBe('lease_superseded');
 });
+
+it('rejects a multipart completion when the lease expires or the owner cancels during promotion', function (bool $cancel): void {
+    $db = makeSqliteTaskDb();
+    $ids = seedSqliteMultipartTask($db);
+    $gate = Mockery::mock(TaskLeaseGate::class);
+    $gate->shouldReceive('applyClaimFilter')->once();
+    if ($cancel) {
+        $gate->shouldReceive('isClaimableLocked')->once()->andReturnFalse();
+    } else {
+        $gate->shouldNotReceive('isClaimableLocked');
+    }
+
+    $staged = new StagedArtifact('committed/key-1', str_repeat('a', 64), 128, 'doc.pdf', 'application/pdf');
+    $mp = Mockery::mock(MultipartArtifactStorage::class);
+    $mp->shouldReceive('maxBytes')->andReturn(1024 * 1024);
+    $mp->shouldReceive('completeStaging')->once()->andReturn(new CompletedMultipart('s3', 'staging/key-1', 'up-1', '"etag"', 128, '', []));
+    $mp->shouldReceive('readPrefix')->once()->andReturn('%PDF-1.7 body');
+    $mp->shouldReceive('promoteStaged')->once()->andReturnUsing(static function () use ($db, $ids, $cancel, $staged): StagedArtifact {
+        if (! $cancel) {
+            $db->table('bh_tasks')->where('id', $ids['task_id'])->update(['lease_until' => now()->subMinute()->toIso8601String()]);
+        }
+
+        return $staged;
+    });
+    $mp->shouldReceive('deleteStaging')->once()->with('committed/key-1');
+    $mp->shouldReceive('deleteStaging')->once()->with('staging/key-1');
+    $storage = Mockery::mock(ArtifactStorage::class);
+    $storage->shouldNotReceive('commitLocked');
+    $storage->shouldReceive('cleanupStaged')->once()->with($staged);
+    $validator = Mockery::mock(PayloadValidator::class);
+    $validator->shouldReceive('validate')->once()->andReturn(PayloadValidationResult::ok());
+
+    $repo = makeTaskRepoForMultipart($db, $storage, gate: $gate);
+    $service = new MultipartUploadService($repo, $mp, $validator, $storage);
+    $result = $service->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
+    $task = $repo->findById($ids['task_id']);
+    expect($result['outcome'])->toBe('lease_superseded')
+        ->and($task?->artifact_ref)->toBeNull()
+        ->and($task?->multipart_upload)->not->toHaveKey('receipt');
+})->with(['expired' => false, 'cancelled' => true]);

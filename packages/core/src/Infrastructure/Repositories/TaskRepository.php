@@ -31,6 +31,9 @@ use Throwable;
 #[Api(since: '1.0')]
 final readonly class TaskRepository
 {
+    // Exact complement of expireExhaustedLeases() on the same PostgreSQL clock.
+    private const string LIVE_LEASE_SQL = 'lease_until >= clock_timestamp() - make_interval(secs => ?)';
+
     public function __construct(
         private ConnectionInterface $db,
         private TasksOptions $tasksOptions,
@@ -81,11 +84,19 @@ final readonly class TaskRepository
             try {
                 $this->applyTimeouts();
 
+                // SKIP LOCKED separates tasks, but two requests for the same profile
+                // could both see it idle. Serialize only that profile's claim check.
+                $this->db->selectOne(
+                    'SELECT pg_advisory_xact_lock(hashtextextended(?, 0))',
+                    ['browsehub:claim:'.strtolower($workstationId).':'.$profileName],
+                    false,
+                );
+
                 $activeLease = $this->db->table($tasksTable)
                     ->where('assigned_workstation_id', $workstationId)
                     ->where('assigned_profile_name', $profileName)
                     ->where('status', TaskStatus::Leased->value)
-                    ->whereRaw('lease_until > clock_timestamp()')
+                    ->whereRaw(self::LIVE_LEASE_SQL, [$this->tasksOptions->leaseGraceSeconds])
                     ->limit(1)
                     ->first(['id']);
 
@@ -185,6 +196,7 @@ final readonly class TaskRepository
         $clampedLease = max(60, min($this->tasksOptions->maxLeaseSeconds, $leaseSeconds));
         $tasksTable = $this->table('tasks');
 
+        $liveLease = self::LIVE_LEASE_SQL;
         $row = $this->db->selectOne(
             "UPDATE {$tasksTable}
              SET lease_until = clock_timestamp() + make_interval(secs => ?),
@@ -196,8 +208,10 @@ final readonly class TaskRepository
                AND assigned_workstation_id = ?
                AND assigned_profile_name = ?
                AND attempts = ?
+               AND {$liveLease}
              RETURNING to_char(lease_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS lease_until_iso",
-            [$clampedLease, $bytesTransferred, $taskId, $workstationId, $profileName, $leaseAttempt],
+            [$clampedLease, $bytesTransferred, $taskId, $workstationId, $profileName, $leaseAttempt, $this->tasksOptions->leaseGraceSeconds],
+            false,
         );
 
         if (is_object($row) && isset($row->lease_until_iso) && is_string($row->lease_until_iso)) {
@@ -239,7 +253,7 @@ final readonly class TaskRepository
             return ['outcome' => 'not_found'];
         }
 
-        $guard = $this->checkLeaseAccess($task, $workstationId, $profileName, $leaseAttempt);
+        $guard = $this->checkLeaseAccess($task, $workstationId, $profileName, $leaseAttempt, beforeUpload: true);
         if ($guard !== null) {
             return ['outcome' => $guard];
         }
@@ -286,6 +300,11 @@ final readonly class TaskRepository
             $guard = $this->checkLeaseAccess($lockedTask, $workstationId, $profileName, $leaseAttempt);
             if ($guard !== null || ! $lockedTask instanceof Task) {
                 return ['outcome' => $guard ?? 'not_found'];
+            }
+
+            // Staging is outside the transaction. Recheck after the host and task locks.
+            if ($this->leaseGate !== null && ! $this->leaseGate->isClaimableLocked($lockedTask)) {
+                return ['outcome' => 'lease_superseded'];
             }
 
             $stored = $this->storage !== null
@@ -781,6 +800,7 @@ final readonly class TaskRepository
     ): bool {
         $tasksTable = $this->table('tasks');
         $encoded = json_encode($session, JSON_THROW_ON_ERROR);
+        $liveLease = self::LIVE_LEASE_SQL;
 
         return $this->db->update(
             "UPDATE {$tasksTable}
@@ -790,14 +810,20 @@ final readonly class TaskRepository
                AND status = 'leased'
                AND attempts = ?
                AND assigned_workstation_id = ?
-               AND assigned_profile_name = ?",
-            [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName],
+               AND assigned_profile_name = ?
+               AND {$liveLease}",
+            [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName, $this->tasksOptions->leaseGraceSeconds],
         ) === 1;
     }
 
     /** @return 'not_found'|'forbidden'|'lease_superseded'|null */
-    private function checkLeaseAccess(?Task $task, string $workstationId, string $profileName, int $leaseAttempt): ?string
-    {
+    private function checkLeaseAccess(
+        ?Task $task,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        bool $beforeUpload = false,
+    ): ?string {
         if (! $task instanceof Task) {
             return 'not_found';
         }
@@ -814,7 +840,18 @@ final readonly class TaskRepository
             return 'forbidden';
         }
 
-        return null;
+        // A lease can expire while staging bytes or waiting for the host and task locks.
+        $candidate = $this->db->table($this->table('tasks').' as t')
+            ->useWritePdo()
+            ->where('t.id', $task->id)
+            ->where('t.status', TaskStatus::Leased->value)
+            ->where('t.attempts', $leaseAttempt)
+            ->whereRaw('t.'.self::LIVE_LEASE_SQL, [$this->tasksOptions->leaseGraceSeconds]);
+        if ($beforeUpload) {
+            $this->leaseGate?->applyClaimFilter($candidate, 't');
+        }
+
+        return $candidate->exists() ? null : 'lease_superseded';
     }
 
     /**

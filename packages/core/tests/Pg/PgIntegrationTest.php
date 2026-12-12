@@ -5,9 +5,11 @@ declare(strict_types=1);
 use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Application\Tasks\TaskQueueService;
+use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Tasks\TaskLeaseGate;
 use BrowseHub\Core\Tests\Support\PgTestCase;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
+use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Domain\Enums\OperationKind;
 use BrowseHub\Domain\Enums\TaskStatus;
 use BrowseHub\Domain\Enums\TransferMode;
@@ -128,6 +130,98 @@ it('scans past TaskLeaseGate-filtered rows inside the CTE without FIFO head-of-l
     expect($blockedRow?->status)->toBe(TaskStatus::Pending);
 });
 
+it('rejects uploads if the owner became ineligible after claim or while staging', function (): void {
+    $gate = new class implements TaskLeaseGate
+    {
+        public bool $ownerActive = true;
+
+        public function applyClaimFilter(Builder $query, string $tasksAlias): void
+        {
+            if (! $this->ownerActive) {
+                $query->whereRaw('1 = 0');
+            }
+        }
+
+        public function isClaimableLocked(Task $task): bool
+        {
+            return $this->ownerActive;
+        }
+    };
+    $this->app->instance(TaskLeaseGate::class, $gate);
+    $repo = app(TaskRepository::class);
+    $queue = app(TaskQueueService::class);
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-upload-owner', 'pool-alpha');
+    $task = $this->db->transaction(static fn () => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'owner-test',
+        consumerRef: 'work-1',
+        idempotencyKey: 'upload-1',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/files/report.pdf',
+        routePoolKey: 'pool-alpha',
+    ))->task);
+    $claimed = $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($claimed?->id)->toBe($task->id)
+        ->and($repo->checkUploadOwnership($task->id, $ws['workstation_id'], 'p01', 1)['outcome'])->toBe('ok');
+
+    $gate->ownerActive = false;
+    $staged = new StagedArtifact('bh-pg-tests/tmp/upload-1', hash('sha256', 'x'), 1, 'report.pdf', 'application/pdf');
+    expect($repo->checkUploadOwnership($task->id, $ws['workstation_id'], 'p01', 1)['outcome'])->toBe('lease_superseded')
+        ->and($repo->markUploaded($task->id, $ws['workstation_id'], 'p01', 1, $staged, TransferMode::BrowserDownload->value)['outcome'])->toBe('lease_superseded')
+        ->and($repo->findById($task->id)?->status)->toBe(TaskStatus::Leased)
+        ->and($repo->findById($task->id)?->artifact_ref)->toBeNull();
+});
+
+it('fences expired attempts after grace and still accepts late arrivals within grace', function (): void {
+    $repo = app(TaskRepository::class);
+    $queue = app(TaskQueueService::class);
+    $id = app(WorkstationSyncService::class)->registerWorkstation('ws-expiry', 'pool-alpha')['workstation_id'];
+    $enqueue = fn (string $ref): Task => $this->db->transaction(static fn () => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'expiry-test',
+        consumerRef: $ref,
+        idempotencyKey: $ref,
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/files/report.pdf',
+        routePoolKey: 'pool-alpha',
+    ))->task);
+    $task = $enqueue('one');
+    $claim = static fn (): ?Task => $repo->claimNext($id, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($claim()?->id)->toBe($task->id);
+    $age = fn (int $seconds): int => $this->db->update(
+        'UPDATE bh_tasks SET lease_until = clock_timestamp() - make_interval(secs => ?) WHERE id = ?',
+        [$seconds, $task->id],
+    );
+
+    $age(5);
+    expect($repo->checkUploadOwnership($task->id, $id, 'p01', 1)['outcome'])->toBe('ok')
+        ->and($repo->saveMultipartSession($task->id, $id, 'p01', 1, ['step' => 1]))->toBeTrue()
+        ->and($repo->renewLease($task->id, $id, 'p01', 1, 120, 10)['outcome'])->toBe('renewed');
+
+    $age(app(TasksOptions::class)->leaseGraceSeconds + 5);
+    $staged = new StagedArtifact('bh-pg-tests/tmp/upload-1', hash('sha256', 'x'), 1, 'report.pdf', 'application/pdf');
+    expect($repo->renewLease($task->id, $id, 'p01', 1, 120, 20)['outcome'])->toBe('lease_superseded')
+        ->and($repo->checkUploadOwnership($task->id, $id, 'p01', 1)['outcome'])->toBe('lease_superseded')
+        ->and($repo->saveMultipartSession($task->id, $id, 'p01', 1, ['step' => 2]))->toBeFalse()
+        ->and($repo->markUploaded($task->id, $id, 'p01', 1, $staged, TransferMode::BrowserDownload->value)['outcome'])->toBe('lease_superseded')
+        ->and($repo->markFailed($task->id, $id, 'p01', 1, 'timeout', null, false)['outcome'])->toBe('lease_superseded');
+
+    $stillLeased = $repo->findById($task->id);
+    expect($stillLeased?->status)->toBe(TaskStatus::Leased)
+        ->and($stillLeased?->bytes_transferred)->toBe(10)
+        ->and($stillLeased?->multipart_upload)->toBe(['step' => 1])
+        ->and($stillLeased?->artifact_ref)->toBeNull();
+
+    $newAttempt = $claim();
+    expect($newAttempt?->id)->toBe($task->id)
+        ->and($newAttempt?->attempts)->toBe(2)
+        ->and($repo->renewLease($task->id, $id, 'p01', 1, 120, 30)['outcome'])->toBe('lease_superseded');
+
+    $other = $enqueue('two');
+    $age(5);
+    expect($claim())->toBeNull()
+        ->and($repo->findById($other->id)?->status)->toBe(TaskStatus::Pending)
+        ->and($repo->markFailed($task->id, $id, 'p01', 2, 'timeout', null, false)['outcome'])->toBe('failed');
+});
+
 it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect dual subs, and RPC against PG17', function (): void {
     $sync = app(WorkstationSyncService::class);
     $ws = $sync->registerWorkstation('ws-http', 'pool-alpha');
@@ -177,6 +271,18 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         ]],
     ])->assertStatus(200)->assertJsonPath('updated', 1);
 
+    foreach (['b0:r2:e3:c4', 'b2:r2:e3:c4', $desiredGen.':unhealthy'] as $otherGeneration) {
+        $ack = $sync->recordAckBatch($ws['workstation_id'], [[
+            'profile_name' => 'p01',
+            'desired_generation' => $desiredGen,
+            'applied_generation' => $otherGeneration,
+            'apply_status' => 'applied',
+        ]]);
+        expect($ack['updated'])->toBe(0)
+            ->and($sync->checkClaimEligibility($ws['workstation_id'], 'p01', 'pool-alpha', $otherGeneration)['eligible'])->toBeFalse()
+            ->and($sync->checkClaimEligibility($ws['workstation_id'], 'p01', 'pool-alpha', $desiredGen)['eligible'])->toBeTrue();
+    }
+
     // Enqueue task -> lease via Centrifugo RPC browsehub:next
     $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(new EnqueueTaskRequest(
         consumerKey: 'consumer-http',
@@ -213,7 +319,22 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
 
     expect($rpcNext->json('result.data.body.task.allowed_redirect_hosts'))->toContain('cdn.example.test');
 
-    // Heartbeat attempt=1
+    // A heartbeat must not revive the attempt after its grace period.
+    $this->db->update(
+        'UPDATE bh_tasks SET lease_until = clock_timestamp() - make_interval(secs => ?) WHERE id = ?',
+        [app(TasksOptions::class)->leaseGraceSeconds + 5, $task->id],
+    );
+    $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$token,
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$task->id}/heartbeat", [
+        'profile_name' => 'p01',
+    ])->assertStatus(409);
+
+    // Heartbeat attempt=1 within grace
+    $this->db->update("UPDATE bh_tasks SET lease_until = clock_timestamp() - interval '5 seconds' WHERE id = ?", [$task->id]);
     $this->withHeaders([
         'Accept' => 'application/json',
         'X-BrowseHub-Protocol' => '1',
