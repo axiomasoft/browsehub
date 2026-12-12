@@ -957,7 +957,7 @@ final readonly class WorkstationSyncService
     public function isBlockedGeneration(string $generation): bool
     {
         return preg_match(
-            '/^b\d+(?::r\d+)?(?::e\d+)?(?::c\d+)?:(?:disabled|removed_from_profile|endpoint_retired|unbound|route_missing|direct_forbidden|unsupported_protocol|unhealthy|secret_unavailable|secret_missing)$/',
+            '/^b\d+(?::r\d+)?(?::e\d+)?(?::c\d+)?:(?:disabled|removed_from_profile|endpoint_retired|unbound|route_missing|direct_forbidden|unsupported_protocol|unhealthy|secret_unavailable|secret_missing|upstream_blocked)$/',
             $generation,
         ) === 1;
     }
@@ -1210,7 +1210,10 @@ final readonly class WorkstationSyncService
             return $base;
         }
 
+        // A distinct generation, like the secret_* cases: with the plain tuple the worker would keep
+        // its acked "blocked" state for that generation and never re-apply once the block clears.
         $base['mode'] = 'blocked';
+        $base['desired_generation'] = $descriptor['generation'].':upstream_blocked';
         $base['block_reason'] = $upstream->blockReason ?? 'route_blocked';
         $base['force_revoke'] = true;
 

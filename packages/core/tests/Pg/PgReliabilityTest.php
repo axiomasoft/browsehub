@@ -231,3 +231,34 @@ it('never regresses desired_generation when a binding changes during GET /config
     expect($row?->binding_revision)->toBe(2)
         ->and($row?->desired_generation)->toBe('b2:r2:e3:c4');
 });
+
+it('gives a generic upstream block its own generation so recovery is re-applied', function (): void {
+    $provider = bhDecoratedProvider(app(ProxyProvider::class));
+    $this->app->instance(ProxyProvider::class, $provider);
+    $sync = app(WorkstationSyncService::class);
+    $ws = $sync->registerWorkstation('ws-upstream')['workstation_id'];
+    $sync->bindProfile($ws, 'p01', 'route-a');
+    $plain = $sync->computeDesiredDescriptor(1, 'route-a', $provider->describeRoute('route-a'))['generation'];
+
+    $provider->forcedUpstream = UpstreamResolutionResult::blocked('provider_maintenance');
+    $blocked = $sync->desiredConfigForWorkstation($ws)['profiles'][0];
+    expect($blocked['mode'])->toBe('blocked')
+        ->and($blocked['block_reason'])->toBe('provider_maintenance')
+        ->and($blocked['desired_generation'])->toBe($plain.':upstream_blocked')
+        ->and($sync->isBlockedGeneration($blocked['desired_generation']))->toBeTrue();
+
+    $ack = $sync->recordAckBatch($ws, [[
+        'profile_name' => 'p01',
+        'desired_generation' => $blocked['desired_generation'],
+        'applied_generation' => $blocked['desired_generation'],
+        'apply_status' => 'blocked',
+    ]]);
+    expect($ack['updated'])->toBe(1);
+
+    $provider->forcedUpstream = null;
+    $recovered = $sync->desiredConfigForWorkstation($ws)['profiles'][0];
+    expect($recovered['mode'])->toBe('proxy')
+        ->and($recovered['desired_generation'])->toBe($plain)
+        ->and($recovered['desired_generation'])->not->toBe($blocked['desired_generation'])
+        ->and($this->db->table('bh_profile_bindings')->where('workstation_id', $ws)->value('desired_generation'))->toBe($plain);
+});
