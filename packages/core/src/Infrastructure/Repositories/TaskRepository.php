@@ -111,7 +111,9 @@ final readonly class TaskRepository
                     ->where('t.status', TaskStatus::Pending->value)
                     ->whereIn('t.route_pool_key', $poolKeys)
                     ->whereIn('t.operation_kind', $allowedOperations)
-                    ->whereRaw("t.attempts < GREATEST(1, COALESCE((t.context_payload->>'max_attempts')::int, ?))", [
+                    // Same bounds as effectiveMaxAttempts(); TaskQueueService validates the hint.
+                    ->whereRaw("t.attempts < LEAST(?, GREATEST(1, COALESCE((t.context_payload->>'max_attempts')::int, ?)))", [
+                        TasksOptions::MAX_ATTEMPTS_CEILING,
                         $this->tasksOptions->maxAttempts,
                     ]);
 
@@ -431,9 +433,7 @@ final readonly class TaskRepository
             }
 
             $attempts = $lockedTask->attempts;
-            $maxAttempts = max(1, min(10, is_int($lockedTask->context_payload['max_attempts'] ?? null)
-                ? $lockedTask->context_payload['max_attempts']
-                : $this->tasksOptions->maxAttempts));
+            $maxAttempts = $this->effectiveMaxAttempts($lockedTask);
 
             $nextStatus = ($retryable && $attempts < $maxAttempts)
                 ? TaskStatus::Pending->value
@@ -722,9 +722,7 @@ final readonly class TaskRepository
                 }
 
                 $lockedTask = $this->hydrateTask($lockedRow);
-                $maxAttempts = max(1, min(10, is_int($lockedTask->context_payload['max_attempts'] ?? null)
-                    ? $lockedTask->context_payload['max_attempts']
-                    : $this->tasksOptions->maxAttempts));
+                $maxAttempts = $this->effectiveMaxAttempts($lockedTask);
 
                 if ($lockedTask->attempts < $maxAttempts) {
                     $updated = $this->db->update(
@@ -875,6 +873,13 @@ final readonly class TaskRepository
 
         $this->db->statement("SET LOCAL lock_timeout = '{$this->locksOptions->lockTimeout}'");
         $this->db->statement("SET LOCAL statement_timeout = '{$this->locksOptions->statementTimeout}'");
+    }
+
+    private function effectiveMaxAttempts(Task $task): int
+    {
+        $hint = $task->context_payload['max_attempts'] ?? null;
+
+        return max(1, min(TasksOptions::MAX_ATTEMPTS_CEILING, is_int($hint) ? $hint : $this->tasksOptions->maxAttempts));
     }
 
     /** Only the event carries the completed lease identity. The persisted and returned rows stay unassigned. */

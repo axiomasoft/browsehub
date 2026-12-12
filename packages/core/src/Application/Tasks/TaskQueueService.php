@@ -44,7 +44,10 @@ final readonly class TaskQueueService
         $id = $request->taskId ?? (string) Str::uuid();
         $encodedAllowedHosts = $request->allowedRedirectHosts === []
             ? null
-            : json_encode(array_values(array_unique(array_map(strtolower(...), $request->allowedRedirectHosts))), JSON_THROW_ON_ERROR);
+            : json_encode(
+                array_values(array_unique(array_map(static fn (string $host): string => strtolower(trim($host)), $request->allowedRedirectHosts))),
+                JSON_THROW_ON_ERROR,
+            );
         $encodedContext = json_encode(
             $request->contextPayload,
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
@@ -217,11 +220,33 @@ final readonly class TaskQueueService
             $this->assertSafeOutboundUrl($request->refererUrl, 'referer_url');
         }
 
+        $this->validateRetryHints($request->contextPayload);
+
         foreach ($request->allowedRedirectHosts as $host) {
             $trimmed = strtolower(trim($host));
             if ($trimmed === '' || str_contains($trimmed, '*') || str_contains($trimmed, '/')) {
                 throw new InvalidArgumentException("allowed_redirect_hosts must contain exact lowercase hostnames (got '{$host}').");
             }
+        }
+    }
+
+    /**
+     * TaskRepository::claimNext() casts these keys in SQL for every candidate row of a pool, so a
+     * value PostgreSQL cannot cast would make every claim in that pool fail, not just this task.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    private function validateRetryHints(array $context): void
+    {
+        if (array_key_exists('max_attempts', $context)) {
+            $maxAttempts = $context['max_attempts'];
+            if (! is_int($maxAttempts) || $maxAttempts < 1 || $maxAttempts > TasksOptions::MAX_ATTEMPTS_CEILING) {
+                throw new InvalidArgumentException('context_payload.max_attempts must be an integer between 1 and '.TasksOptions::MAX_ATTEMPTS_CEILING.'.');
+            }
+        }
+
+        if (array_key_exists('allow_direct', $context) && ! is_bool($context['allow_direct'])) {
+            throw new InvalidArgumentException('context_payload.allow_direct must be a boolean.');
         }
     }
 

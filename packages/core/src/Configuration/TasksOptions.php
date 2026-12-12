@@ -13,6 +13,9 @@ use Packman\Config\Laravel\ConfigurationValidator;
 #[Api(since: '1.0')]
 final readonly class TasksOptions
 {
+    /** Upper bound for the configured default and for a task's context_payload.max_attempts. */
+    public const int MAX_ATTEMPTS_CEILING = 10;
+
     /** @var list<string> */
     private const array KEYS = [
         'default_lease_seconds',
@@ -68,8 +71,8 @@ final readonly class TasksOptions
         }
 
         $maxAttempts = $config['max_attempts'] ?? 3;
-        if (! is_int($maxAttempts) || $maxAttempts < 1 || $maxAttempts > 10) {
-            $validator->add($path.'.max_attempts', 'must be an integer between 1 and 10');
+        if (! is_int($maxAttempts) || $maxAttempts < 1 || $maxAttempts > self::MAX_ATTEMPTS_CEILING) {
+            $validator->add($path.'.max_attempts', 'must be an integer between 1 and '.self::MAX_ATTEMPTS_CEILING);
             $maxAttempts = 3;
         }
 

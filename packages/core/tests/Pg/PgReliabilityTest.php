@@ -1,0 +1,133 @@
+<?php
+
+declare(strict_types=1);
+use BrowseHub\Application\Sync\WorkstationSyncService;
+use BrowseHub\Application\Tasks\TaskQueueService;
+use BrowseHub\Configuration\TasksOptions;
+use BrowseHub\Contracts\Proxy\ProxyProvider;
+use BrowseHub\Core\Tests\Support\PgTestCase;
+use BrowseHub\Domain\Dto\EnqueueTaskRequest;
+use BrowseHub\Domain\Dto\RouteDescriptor;
+use BrowseHub\Domain\Dto\UpstreamResolutionResult;
+use BrowseHub\Domain\Enums\OperationKind;
+use BrowseHub\Infrastructure\Repositories\TaskRepository;
+
+require_once __DIR__.'/../Support/PgTestCase.php';
+
+uses(PgTestCase::class)->group('pg');
+
+/**
+ * Wraps the suite's pool provider: optionally forces resolveUpstream() to a generic block and
+ * runs a hook between the sync service's binding read and its desired_generation write.
+ */
+function bhDecoratedProvider(ProxyProvider $inner): ProxyProvider
+{
+    return new class($inner) implements ProxyProvider
+    {
+        public ?UpstreamResolutionResult $forcedUpstream = null;
+
+        /** @var (Closure(): void)|null */
+        public ?Closure $onDescribeRoutes = null;
+
+        public function __construct(private readonly ProxyProvider $inner) {}
+
+        public function listActiveRoutesForPool(string $routePoolKey, bool $includeDirect = false): array
+        {
+            return $this->inner->listActiveRoutesForPool($routePoolKey, $includeDirect);
+        }
+
+        public function listPoolKeysForRoute(string $routeRef): array
+        {
+            return $this->inner->listPoolKeysForRoute($routeRef);
+        }
+
+        public function describeRoute(string $routeRef): ?RouteDescriptor
+        {
+            return $this->inner->describeRoute($routeRef);
+        }
+
+        public function describeRoutes(array $routeRefs): array
+        {
+            $hook = $this->onDescribeRoutes;
+            $this->onDescribeRoutes = null;
+            if ($hook !== null) {
+                $hook();
+            }
+
+            return $this->inner->describeRoutes($routeRefs);
+        }
+
+        public function resolveUpstream(string $routeRef): UpstreamResolutionResult
+        {
+            return $this->forcedUpstream ?? $this->inner->resolveUpstream($routeRef);
+        }
+
+        public function enforceUniqueRoutePerWorkstation(): bool
+        {
+            return $this->inner->enforceUniqueRoutePerWorkstation();
+        }
+    };
+}
+
+/** @param array<string, mixed> $context */
+function bhRequest(string $key, array $context = []): EnqueueTaskRequest
+{
+    return new EnqueueTaskRequest(
+        consumerKey: 'reliability',
+        consumerRef: $key,
+        idempotencyKey: $key,
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/files/'.$key.'.pdf',
+        routePoolKey: 'pool-alpha',
+        contextPayload: $context,
+    );
+}
+
+it('rejects context_payload retry hints the claim query cannot evaluate', function (array $context, string $message): void {
+    $queue = app(TaskQueueService::class);
+
+    expect(fn () => $this->db->transaction(static fn () => $queue->enqueue(bhRequest('poison', $context))))
+        ->toThrow(InvalidArgumentException::class, $message);
+    expect($this->db->table('bh_tasks')->count())->toBe(0);
+})->with([
+    'string max_attempts' => [['max_attempts' => 'three'], 'context_payload.max_attempts'],
+    'float max_attempts' => [['max_attempts' => 2.5], 'context_payload.max_attempts'],
+    'zero max_attempts' => [['max_attempts' => 0], 'context_payload.max_attempts'],
+    'above ceiling' => [['max_attempts' => TasksOptions::MAX_ATTEMPTS_CEILING + 1], 'context_payload.max_attempts'],
+    'string allow_direct' => [['allow_direct' => 'maybe'], 'context_payload.allow_direct'],
+]);
+
+it('keeps claiming other tasks of the pool once a valid retry hint is stored', function (): void {
+    $queue = app(TaskQueueService::class);
+    $repo = app(TaskRepository::class);
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-hints', 'pool-alpha')['workstation_id'];
+
+    $this->db->transaction(static function () use ($queue): void {
+        $queue->enqueue(bhRequest('hinted', ['max_attempts' => 1, 'allow_direct' => false]));
+        $queue->enqueue(bhRequest('plain'));
+    });
+
+    $first = $repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($first?->consumer_ref)->toBe('hinted')
+        ->and($repo->markFailed($first->id, $ws, 'p01', 1, 'timeout', null, true)['outcome'])->toBe('failed');
+
+    $second = $repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($second?->consumer_ref)->toBe('plain');
+});
+
+it('stores redirect hosts in the normalised form it validated', function (): void {
+    $queue = app(TaskQueueService::class);
+    $request = new EnqueueTaskRequest(
+        consumerKey: 'reliability',
+        consumerRef: 'hosts',
+        idempotencyKey: 'hosts',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/files/hosts.pdf',
+        routePoolKey: 'pool-alpha',
+        allowedRedirectHosts: [' CDN.example.test ', 'cdn.example.test', 'files.example.test'],
+    );
+
+    $task = $this->db->transaction(static fn () => $queue->enqueue($request))->task;
+
+    expect($task->allowed_redirect_hosts)->toBe(['cdn.example.test', 'files.example.test']);
+});
