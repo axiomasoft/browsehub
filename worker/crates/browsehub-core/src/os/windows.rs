@@ -504,7 +504,7 @@ pub fn atomic_replace_private_file(target: &Path, bytes: &[u8]) -> io::Result<()
     restrict_file(&tmp_path)?;
     check(unsafe {
         MoveFileExW(
-            wide(tmp_path.as_ref()).as_ptr(),
+            wide(&tmp_path).as_ptr(),
             wide(target).as_ptr(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
