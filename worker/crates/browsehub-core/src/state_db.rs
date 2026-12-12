@@ -105,12 +105,42 @@ async fn legacy_table_exists(db: &mut SqliteConnection, table: &str) -> Result<b
     Ok(exists)
 }
 
+/// SQLite URI for opening `path` read-only. A URI path must be percent-encoded (a bare `?`, `#` or
+/// `%` in a directory name would otherwise end or corrupt it) and Windows paths need forward
+/// slashes with a leading `/` before the drive letter; `canonicalize` returns the verbatim
+/// `\\?\C:\...` form there, which SQLite cannot open after a bare `file:` prefix.
+fn readonly_sqlite_uri(path: &str, windows: bool) -> String {
+    let mut path = path.to_owned();
+    if windows {
+        path = path.replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//?/UNC/") {
+            path = format!("//{unc}");
+        } else if let Some(verbatim) = path.strip_prefix("//?/") {
+            path = verbatim.to_owned();
+        }
+        if path.as_bytes().get(1) == Some(&b':') {
+            path.insert(0, '/');
+        }
+    }
+    let mut uri = String::from("file:");
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                uri.push(char::from(byte));
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?mode=ro");
+    uri
+}
+
 async fn import_legacy_sqlite(db: &mut SqliteConnection, legacy_path: &Path) -> Result<()> {
     let abs = std::fs::canonicalize(legacy_path).unwrap_or_else(|_| legacy_path.to_path_buf());
     let path_str = abs
         .to_str()
         .context("legacy SQLite path must be valid UTF-8")?;
-    let uri = format!("file:{}?mode=ro", path_str);
+    let uri = readonly_sqlite_uri(path_str, cfg!(windows));
 
     sqlx::query("ATTACH DATABASE ? AS legacy")
         .bind(&uri)
@@ -188,6 +218,31 @@ async fn import_legacy_sqlite(db: &mut SqliteConnection, legacy_path: &Path) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_uri_is_percent_encoded_and_windows_safe() {
+        assert_eq!(
+            readonly_sqlite_uri("/tmp/a b/c?d#e%f.sqlite", false),
+            "file:/tmp/a%20b/c%3Fd%23e%25f.sqlite?mode=ro"
+        );
+        // A backslash is an ordinary file name character on Unix.
+        assert_eq!(
+            readonly_sqlite_uri("/tmp/a\\b", false),
+            "file:/tmp/a%5Cb?mode=ro"
+        );
+        assert_eq!(
+            readonly_sqlite_uri(r"\\?\C:\Users\Me\legacy.sqlite", true),
+            "file:/C:/Users/Me/legacy.sqlite?mode=ro"
+        );
+        assert_eq!(
+            readonly_sqlite_uri(r"C:\Users\Me\legacy.sqlite", true),
+            "file:/C:/Users/Me/legacy.sqlite?mode=ro"
+        );
+        assert_eq!(
+            readonly_sqlite_uri(r"\\?\UNC\srv\share\l.sqlite", true),
+            "file://srv/share/l.sqlite?mode=ro"
+        );
+    }
     use sha2::{Digest, Sha256};
 
     #[tokio::test]
