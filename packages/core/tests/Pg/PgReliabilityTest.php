@@ -1,15 +1,23 @@
 <?php
 
 declare(strict_types=1);
+
+use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Application\Tasks\TaskQueueService;
+use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
+use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\Support\PgTestCase;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
 use BrowseHub\Domain\Dto\RouteDescriptor;
+use BrowseHub\Domain\Dto\StagedArtifact;
+use BrowseHub\Domain\Dto\StoredArtifact;
 use BrowseHub\Domain\Dto\UpstreamResolutionResult;
 use BrowseHub\Domain\Enums\OperationKind;
+use BrowseHub\Domain\Enums\TaskStatus;
+use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
 
 require_once __DIR__.'/../Support/PgTestCase.php';
@@ -130,4 +138,32 @@ it('stores redirect hosts in the normalised form it validated', function (): voi
     $task = $this->db->transaction(static fn () => $queue->enqueue($request))->task;
 
     expect($task->allowed_redirect_hosts)->toBe(['cdn.example.test', 'files.example.test']);
+});
+
+it('reports the reconciled lease identity to observers without persisting it', function (): void {
+    $observer = new class implements TaskLifecycleObserver
+    {
+        public ?Task $failed = null;
+
+        public function lockBeforeTask(Task $task, ?StagedArtifact $staged): void {}
+
+        public function onUploaded(Task $task, StoredArtifact $artifact): void {}
+
+        public function onFailed(Task $task, string $errorCode, ?string $detail): void
+        {
+            $this->failed = $task;
+        }
+
+        public function onConsumed(Task $task): void {}
+    };
+    $repo = new TaskRepository($this->db, app(TasksOptions::class), new LocksOptions, app(ControlOutbox::class), observer: $observer);
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-reconcile', 'pool-alpha')['workstation_id'];
+    $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(bhRequest('orphan')))->task;
+    expect($repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->id)->toBe($task->id);
+
+    expect($repo->reconcileOrphanedTasks(10, static fn (Task $t): bool => $t->id === $task->id))->toBe(1)
+        ->and($observer->failed?->status)->toBe(TaskStatus::Failed)
+        ->and($observer->failed?->assigned_workstation_id)->toBe($ws)
+        ->and($observer->failed?->assigned_profile_name)->toBe('p01')
+        ->and($repo->findById($task->id)?->assigned_workstation_id)->toBeNull();
 });

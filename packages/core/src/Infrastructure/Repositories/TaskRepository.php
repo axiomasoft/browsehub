@@ -642,7 +642,7 @@ final readonly class TaskRepository
 
                 $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
                 $fresh = $this->findById($taskId) ?? $lockedTask;
-                $this->observer?->onFailed($fresh, 'owner_terminal', 'Task owner reached terminal state during reconciliation.');
+                $this->observer?->onFailed($this->observerSnapshot($fresh, $lockedTask), 'owner_terminal', 'Task owner reached terminal state during reconciliation.');
 
                 return true;
             });
