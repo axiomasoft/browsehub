@@ -11,6 +11,8 @@ use Packman\Attributes\Api;
 
 /**
  * Session-scoped PostgreSQL advisory lock serializing concurrent uploads for the same task ID.
+ * Both calls use the write PDO: with a read/write split, a lock taken on a replica (or a
+ * different read host per request) would not exclude anything.
  */
 #[Api(since: '1.0')]
 final readonly class UploadLockGuard
@@ -29,6 +31,7 @@ final readonly class UploadLockGuard
         $row = $this->db->selectOne(
             'SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired',
             [$this->locks->uploadPrefix.$taskId],
+            false,
         );
 
         return is_object($row) && isset($row->acquired) && (bool) $row->acquired === true;
@@ -43,6 +46,7 @@ final readonly class UploadLockGuard
         $this->db->select(
             'SELECT pg_advisory_unlock(hashtextextended(?, 0))',
             [$this->locks->uploadPrefix.$taskId],
+            false,
         );
     }
 }

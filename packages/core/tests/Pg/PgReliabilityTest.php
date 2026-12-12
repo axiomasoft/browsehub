@@ -5,6 +5,7 @@ declare(strict_types=1);
 use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Application\Tasks\TaskQueueService;
+use BrowseHub\Application\Tasks\UploadLockGuard;
 use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
@@ -19,6 +20,8 @@ use BrowseHub\Domain\Enums\OperationKind;
 use BrowseHub\Domain\Enums\TaskStatus;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
+use Illuminate\Database\Connection;
+use Illuminate\Support\Str;
 
 require_once __DIR__.'/../Support/PgTestCase.php';
 
@@ -166,4 +169,42 @@ it('reports the reconciled lease identity to observers without persisting it', f
         ->and($observer->failed?->assigned_workstation_id)->toBe($ws)
         ->and($observer->failed?->assigned_profile_name)->toBe('p01')
         ->and($repo->findById($task->id)?->assigned_workstation_id)->toBeNull();
+});
+
+it('takes the upload lock on the write connection of a read/write split', function (): void {
+    $base = config('database.connections.pgsql');
+    expect($base)->toBeArray();
+    // The read host refuses connections: any statement routed to the read PDO fails loudly.
+    config()->set('database.connections.pgsql_split', [
+        ...$base,
+        'read' => ['host' => '127.0.0.1', 'port' => 1],
+        'write' => ['host' => $base['host'], 'port' => $base['port']],
+        'sticky' => false,
+    ]);
+    $split = $this->app['db']->connection('pgsql_split');
+    expect($split)->toBeInstanceOf(Connection::class);
+
+    $guard = new UploadLockGuard($split, new LocksOptions);
+    $taskId = (string) Str::uuid();
+    $other = $this->connectionPdo('browsehub-upload-lock-peer');
+    $key = (new LocksOptions)->uploadPrefix.$taskId;
+    $peerTry = static function () use ($other, $key): bool {
+        $stmt = $other->prepare('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired');
+        $stmt->execute([$key]);
+        $acquired = (bool) $stmt->fetchColumn();
+        if ($acquired) {
+            $other->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([$key]);
+        }
+
+        return $acquired;
+    };
+
+    try {
+        expect($guard->tryAcquire($taskId))->toBeTrue()
+            ->and($peerTry())->toBeFalse();
+        $guard->release($taskId);
+        expect($peerTry())->toBeTrue();
+    } finally {
+        $split->disconnect();
+    }
 });
