@@ -135,7 +135,12 @@ final readonly class BrowseHubSurfaceGate implements FilamentSurfaceGate
             }
         }
 
-        return $this->inner->authorizeWidget($widget, $plugin, $otherwise);
+        $inner = $this->inner->authorizeWidget($widget, $plugin, $otherwise);
+        if (! $inner->allowed()) {
+            return $inner;
+        }
+
+        return $this->domainResponse('viewAny', null);
     }
 
     /**
@@ -260,6 +265,10 @@ final readonly class BrowseHubSurfaceGate implements FilamentSurfaceGate
         }
 
         $scope = $this->resolveScope();
+        if ($scope === null) {
+            return false;
+        }
+
         if ($panel->tenantMode() === TenantMode::Required && in_array($scope->id(), ['global', 'system', ''], true)) {
             return false;
         }
@@ -267,7 +276,7 @@ final readonly class BrowseHubSurfaceGate implements FilamentSurfaceGate
         return $this->container->make(PanelAdmitter::class)->admit($panel, $user, $scope) !== null;
     }
 
-    private function resolveScope(): ScopeRef
+    private function resolveScope(): ?ScopeRef
     {
         if ($this->container === null || ! $this->container->bound(ContextResolverInterface::class)) {
             return new ScopeRef('global');
@@ -276,12 +285,12 @@ final readonly class BrowseHubSurfaceGate implements FilamentSurfaceGate
         try {
             $resolved = $this->container->make(ContextResolverInterface::class)->current();
             if ($resolved === null) {
-                return new ScopeRef('global');
+                return null;
             }
 
             return $resolved instanceof ScopeRef ? $resolved : new ScopeRef($resolved->id());
         } catch (ScopeUnavailableException) {
-            return new ScopeRef('global');
+            return null;
         }
     }
 

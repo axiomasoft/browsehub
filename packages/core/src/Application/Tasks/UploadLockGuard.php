@@ -29,6 +29,7 @@ final readonly class UploadLockGuard
         $row = $this->db->selectOne(
             'SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired',
             [$this->locks->uploadPrefix.$taskId],
+            false,
         );
 
         return is_object($row) && isset($row->acquired) && (bool) $row->acquired === true;
@@ -43,6 +44,7 @@ final readonly class UploadLockGuard
         $this->db->select(
             'SELECT pg_advisory_unlock(hashtextextended(?, 0))',
             [$this->locks->uploadPrefix.$taskId],
+            false,
         );
     }
 }

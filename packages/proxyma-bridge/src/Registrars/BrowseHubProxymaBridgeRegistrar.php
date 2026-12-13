@@ -6,8 +6,12 @@ namespace BrowseHub\ProxymaBridge\Registrars;
 
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Configuration\BrowseHubOptions;
+use BrowseHub\Configuration\StaticProxyOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
 use BrowseHub\Contracts\Proxy\RouteCatalogUiProvider;
+use BrowseHub\Infrastructure\Proxy\DirectProxyProvider;
+use BrowseHub\Infrastructure\Proxy\NullRouteCatalogUiProvider;
+use BrowseHub\Infrastructure\Proxy\StaticConfigProxyProvider;
 use BrowseHub\Infrastructure\Repositories\WorkstationRepository;
 use BrowseHub\ProxymaBridge\Contracts\CatalogAuthRunner;
 use BrowseHub\ProxymaBridge\Filament\BrowseHubCatalogExtension;
@@ -60,11 +64,47 @@ final class BrowseHubProxymaBridgeRegistrar implements PackageRegistrar
             logger: $app->make(LoggerInterface::class),
         ));
 
-        $options = $app->bound(BrowseHubOptions::class) ? $app->make(BrowseHubOptions::class) : null;
-        if ($options === null || $options->proxyMode === 'provider') {
-            $app->bind(ProxyProvider::class, ProxymaRouteAdapter::class);
-            $app->bind(RouteCatalogUiProvider::class, ProxymaRouteAdapter::class);
-        }
+        $app->bindIf(ProxyProvider::class, static function (Application $app): ProxyProvider {
+            $options = $app->bound(BrowseHubOptions::class) ? $app->make(BrowseHubOptions::class) : null;
+
+            return match ($options !== null ? $options->proxyMode : 'provider') {
+                'static' => new StaticConfigProxyProvider($app->make(StaticProxyOptions::class)),
+                'direct' => new DirectProxyProvider,
+                default => $app->make(ProxymaRouteAdapter::class),
+            };
+        });
+
+        $app->extend(ProxyProvider::class, static function (mixed $service, Application $app): ProxyProvider {
+            if ($service instanceof DirectProxyProvider) {
+                $options = $app->bound(BrowseHubOptions::class) ? $app->make(BrowseHubOptions::class) : null;
+                if ($options === null || $options->proxyMode === 'provider') {
+                    return $app->make(ProxymaRouteAdapter::class);
+                }
+            }
+
+            return $service instanceof ProxyProvider ? $service : $app->make(ProxymaRouteAdapter::class);
+        });
+
+        $app->bindIf(RouteCatalogUiProvider::class, static function (Application $app): RouteCatalogUiProvider {
+            $options = $app->bound(BrowseHubOptions::class) ? $app->make(BrowseHubOptions::class) : null;
+
+            return match ($options !== null ? $options->proxyMode : 'provider') {
+                'static' => new StaticConfigProxyProvider($app->make(StaticProxyOptions::class)),
+                'direct' => new NullRouteCatalogUiProvider,
+                default => $app->make(ProxymaRouteAdapter::class),
+            };
+        });
+
+        $app->extend(RouteCatalogUiProvider::class, static function (mixed $service, Application $app): RouteCatalogUiProvider {
+            if ($service instanceof NullRouteCatalogUiProvider) {
+                $options = $app->bound(BrowseHubOptions::class) ? $app->make(BrowseHubOptions::class) : null;
+                if ($options === null || $options->proxyMode === 'provider') {
+                    return $app->make(ProxymaRouteAdapter::class);
+                }
+            }
+
+            return $service instanceof RouteCatalogUiProvider ? $service : $app->make(ProxymaRouteAdapter::class);
+        });
 
         if (interface_exists(CatalogExtension::class)) {
             $app->bind(BrowseHubCatalogExtension::class, static fn (Application $app): BrowseHubCatalogExtension => new BrowseHubCatalogExtension(

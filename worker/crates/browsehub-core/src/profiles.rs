@@ -1251,6 +1251,7 @@ pub fn is_blocked_generation(gen_str: &str) -> bool {
                 | "unhealthy"
                 | "secret_unavailable"
                 | "secret_missing"
+                | "route_blocked"
                 | "binding_deleted"
                 | "workstation_unauthorized"
                 | "sync_agent_unavailable"
@@ -2019,16 +2020,9 @@ async fn handle(
             }))
         }
         Some("proxy_ack") => {
-            let status_str = msg["status"]
+            let raw_status = msg["status"]
                 .as_str()
                 .with_context(|| format!("missing status in proxy_ack for profile '{name}'"))?;
-            ensure!(
-                matches!(
-                    status_str,
-                    "applied" | "blocked" | "proxy_auth_failed" | "proxy_conflict" | "apply_failed"
-                ),
-                "invalid proxy_ack status {status_str:?} for profile '{name}'"
-            );
             let incoming_gen = msg["generation"].as_str();
             let is_transient = incoming_gen.is_some_and(|g| g.starts_with("transient:"));
             let err_str: Option<String> = msg["error"].as_str().map(|s| {
@@ -2044,6 +2038,29 @@ async fn handle(
             .bind(name)
             .fetch_optional(&mut *db)
             .await?;
+
+            let desired_gen = match &current {
+                Some(row) => row.try_get::<Option<String>, _>("desired_generation")?,
+                None => None,
+            };
+            let matches_blocked_desired = incoming_gen.is_some()
+                && desired_gen.as_deref().is_some_and(is_blocked_generation)
+                && incoming_gen == desired_gen.as_deref();
+            let status_str = if raw_status == "revoked"
+                && (matches_blocked_desired
+                    || (is_transient && incoming_gen.is_some_and(is_blocked_generation)))
+            {
+                "blocked"
+            } else {
+                raw_status
+            };
+            ensure!(
+                matches!(
+                    status_str,
+                    "applied" | "blocked" | "proxy_auth_failed" | "proxy_conflict" | "apply_failed"
+                ),
+                "invalid proxy_ack status {raw_status:?} for profile '{name}'"
+            );
 
             if is_transient {
                 let prev_gen: Option<String> = match &current {
@@ -2071,11 +2088,7 @@ async fn handle(
             }
 
             if let Some(row) = current {
-                let desired_gen: Option<String> = row.try_get("desired_generation")?;
                 let prev_gen: Option<String> = row.try_get("applied_generation")?;
-                let matches_blocked_desired = incoming_gen.is_some()
-                    && desired_gen.as_deref().is_some_and(is_blocked_generation)
-                    && incoming_gen == desired_gen.as_deref();
                 if !matches_blocked_desired {
                     if let Some(dg) = desired_gen.as_deref()
                         && is_blocked_generation(dg)

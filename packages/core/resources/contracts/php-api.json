@@ -950,6 +950,15 @@
                             "optional": true,
                             "default": "null",
                             "flags": 4
+                        },
+                        {
+                            "name": "challengeProfiles",
+                            "type": "?BrowseHub\\Contracts\\Challenges\\ChallengeProfileProvider",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 4
                         }
                     ],
                     "return": null,
@@ -1926,6 +1935,16 @@
                     "return": null,
                     "doc": []
                 },
+                "__debugInfo": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "array",
+                    "doc": []
+                },
                 "fromArray": {
                     "visibility": "public",
                     "static": true,
@@ -2112,6 +2131,16 @@
                         }
                     ],
                     "return": null,
+                    "doc": []
+                },
+                "__debugInfo": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "array",
                     "doc": []
                 },
                 "fromArray": {
@@ -7832,6 +7861,15 @@
                             "variadic": false,
                             "optional": false,
                             "default": null,
+                            "flags": 4
+                        },
+                        {
+                            "name": "challengeProfiles",
+                            "type": "?BrowseHub\\Contracts\\Challenges\\ChallengeProfileProvider",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
                             "flags": 4
                         }
                     ],

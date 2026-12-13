@@ -34,6 +34,20 @@ final readonly class TaskRepository
     // Exact complement of expireExhaustedLeases() on the same PostgreSQL clock.
     private const string LIVE_LEASE_SQL = 'lease_until >= clock_timestamp() - make_interval(secs => ?)';
 
+    // Matches canonical boolean `true` and legacy `1` / `"true"` / `"1"` without casting arbitrary values.
+    private const string DIRECT_ELIGIBLE_SQL = "(t.route_pool_key = 'direct' OR t.context_payload->'allow_direct' IN ('true'::jsonb, '1'::jsonb) OR (jsonb_typeof(t.context_payload->'allow_direct') = 'string' AND lower(btrim(t.context_payload->>'allow_direct')) IN ('true', '1')))";
+
+    /** @var list<string> */
+    private const array PERMANENT_ERROR_CODES = [
+        'payload_too_large',
+        'max_bytes_exceeded',
+        'redirect_disallowed',
+        'protect_quarantined',
+        'http_404',
+        'http_410',
+        'lease_superseded',
+    ];
+
     public function __construct(
         private ConnectionInterface $db,
         private TasksOptions $tasksOptions,
@@ -47,7 +61,9 @@ final readonly class TaskRepository
 
     public function findById(string $taskId): ?Task
     {
-        $model = Task::on($this->connectionName())->find($taskId);
+        $query = Task::on($this->connectionName());
+        $query->getQuery()->useWritePdo();
+        $model = $query->find($taskId);
 
         return $model instanceof Task ? $model : null;
     }
@@ -78,6 +94,9 @@ final readonly class TaskRepository
 
         $tasksTable = $this->table('tasks');
         $retries = max(1, $this->tasksOptions->claimRetries);
+        $defaultMaxAttempts = max(1, min(10, $this->tasksOptions->maxAttempts));
+        /** @var list<string> $excludedIds */
+        $excludedIds = [];
 
         for ($attempt = 0; $attempt < $retries; $attempt++) {
             $this->db->beginTransaction();
@@ -111,12 +130,17 @@ final readonly class TaskRepository
                     ->where('t.status', TaskStatus::Pending->value)
                     ->whereIn('t.route_pool_key', $poolKeys)
                     ->whereIn('t.operation_kind', $allowedOperations)
-                    ->whereRaw("t.attempts < GREATEST(1, COALESCE((t.context_payload->>'max_attempts')::int, ?))", [
-                        $this->tasksOptions->maxAttempts,
-                    ]);
+                    ->whereRaw(
+                        "t.attempts < CASE WHEN t.context_payload->>'max_attempts' ~ '^[0-9]{1,2}$' THEN LEAST(10, GREATEST(1, (t.context_payload->>'max_attempts')::int)) ELSE ? END",
+                        [$defaultMaxAttempts],
+                    );
+
+                if ($excludedIds !== []) {
+                    $candidate->whereNotIn('t.id', $excludedIds);
+                }
 
                 if ($directOnly) {
-                    $candidate->whereRaw("(t.route_pool_key = 'direct' OR COALESCE((t.context_payload->>'allow_direct')::boolean, false) = true)");
+                    $candidate->whereRaw(self::DIRECT_ELIGIBLE_SQL);
                 }
 
                 if ($bindingNamespace !== null && $bindingNamespace !== '') {
@@ -152,6 +176,7 @@ final readonly class TaskRepository
                     RETURNING t.*,
                               to_char(t.lease_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS lease_until_iso",
                     $bindings,
+                    false,
                 );
 
                 if (! is_object($claimed)) {
@@ -162,6 +187,7 @@ final readonly class TaskRepository
 
                 $task = $this->hydrateTask($claimed);
                 if ($this->leaseGate !== null && ! $this->leaseGate->isClaimableLocked($task)) {
+                    $excludedIds[] = $task->id;
                     $this->db->rollBack();
 
                     continue;
@@ -437,7 +463,8 @@ final readonly class TaskRepository
                 ? $lockedTask->context_payload['max_attempts']
                 : $this->tasksOptions->maxAttempts));
 
-            $nextStatus = ($retryable && $attempts < $maxAttempts)
+            $canRetry = $retryable && ! in_array($errorCode, self::PERMANENT_ERROR_CODES, true);
+            $nextStatus = ($canRetry && $attempts < $maxAttempts)
                 ? TaskStatus::Pending->value
                 : TaskStatus::Failed->value;
 
@@ -447,6 +474,7 @@ final readonly class TaskRepository
                      lease_until = NULL,
                      assigned_workstation_id = NULL,
                      assigned_profile_name = NULL,
+                     multipart_upload = NULL,
                      error_code = ?,
                      error_detail = ?,
                      updated_at = clock_timestamp()
@@ -576,24 +604,25 @@ final readonly class TaskRepository
         $tasksTable = $this->table('tasks');
 
         $candidates = $this->db->select(
-            "SELECT id
+            "SELECT *
              FROM {$tasksTable}
              WHERE status IN ('pending', 'leased', 'uploaded')
              ORDER BY updated_at, id
              LIMIT ?",
             [$bounded],
+            false,
         );
 
         $reconciled = 0;
 
         foreach ($candidates as $candidate) {
-            $taskId = is_object($candidate) && isset($candidate->id) && is_string($candidate->id) ? $candidate->id : null;
-            if ($taskId === null) {
+            if (! is_object($candidate)) {
                 continue;
             }
 
-            $snapshot = $this->findById($taskId);
-            if (! $snapshot instanceof Task) {
+            $snapshot = $this->hydrateTask($candidate);
+            $taskId = $snapshot->id;
+            if ($taskId === '') {
                 continue;
             }
 
@@ -604,7 +633,7 @@ final readonly class TaskRepository
             /** @var array{key: string, upload_id: string}|null $abortTarget */
             $abortTarget = null;
 
-            $didReconcile = $this->runLockedTransaction(function () use ($snapshot, $taskId, &$abortTarget): bool {
+            $didReconcile = $this->runLockedTransaction(function () use ($snapshot, $taskId, $isOrphaned, &$abortTarget): bool {
                 $this->observer?->lockBeforeTask($snapshot, null);
 
                 $tasksTable = $this->table('tasks');
@@ -614,12 +643,17 @@ final readonly class TaskRepository
                      WHERE id = ? AND status IN ('pending', 'leased', 'uploaded')
                      FOR UPDATE SKIP LOCKED",
                     [$taskId],
+                    false,
                 );
                 if (! is_object($lockedRow)) {
                     return false;
                 }
 
                 $lockedTask = $this->hydrateTask($lockedRow);
+                if ($isOrphaned !== null && ! $isOrphaned($lockedTask)) {
+                    return false;
+                }
+
                 $updated = $this->db->update(
                     "UPDATE {$tasksTable}
                      SET status = 'failed',
@@ -631,6 +665,7 @@ final readonly class TaskRepository
                          artifact_mime = NULL,
                          artifact_size_bytes = NULL,
                          artifact_sha256 = NULL,
+                         multipart_upload = NULL,
                          error_code = 'owner_terminal',
                          error_detail = 'Task owner reached terminal state during reconciliation.',
                          updated_at = clock_timestamp()
@@ -644,7 +679,11 @@ final readonly class TaskRepository
 
                 $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
                 $fresh = $this->findById($taskId) ?? $lockedTask;
-                $this->observer?->onFailed($fresh, 'owner_terminal', 'Task owner reached terminal state during reconciliation.');
+                $this->observer?->onFailed(
+                    $this->observerSnapshot($fresh, $lockedTask),
+                    'owner_terminal',
+                    'Task owner reached terminal state during reconciliation.',
+                );
 
                 return true;
             });
@@ -672,7 +711,8 @@ final readonly class TaskRepository
         $grace = $this->tasksOptions->leaseGraceSeconds;
 
         $query = $this->db->table($tasksTable.' as t')
-            ->select('t.id')
+            ->useWritePdo()
+            ->select('t.*')
             ->where('t.status', TaskStatus::Leased->value)
             ->whereRaw('t.lease_until < clock_timestamp() - make_interval(secs => ?)', [$grace])
             ->orderBy('t.lease_until')
@@ -684,28 +724,27 @@ final readonly class TaskRepository
         }
 
         if ($directOnly) {
-            $query->whereRaw("(t.route_pool_key = 'direct' OR COALESCE((t.context_payload->>'allow_direct')::boolean, false) = true)");
+            $query->whereRaw(self::DIRECT_ELIGIBLE_SQL);
         }
 
-        $candidateIds = $query->pluck('t.id')->filter(static fn (mixed $id): bool => is_string($id))->values()->all();
+        $candidateRows = $query->get();
         $expiredCount = 0;
 
-        foreach ($candidateIds as $taskId) {
-            $snapshot = $this->findById($taskId);
-            if (! $snapshot instanceof Task) {
+        foreach ($candidateRows as $candidateRow) {
+            $snapshot = $this->hydrateTask($candidateRow);
+            $taskId = $snapshot->id;
+            if ($taskId === '') {
                 continue;
             }
 
             /** @var array{key: string, upload_id: string}|null $abortTarget */
             $abortTarget = null;
-            $becameFailed = false;
 
             $changed = $this->runLockedTransaction(function () use (
                 $snapshot,
                 $taskId,
                 $grace,
                 &$abortTarget,
-                &$becameFailed,
             ): bool {
                 $this->observer?->lockBeforeTask($snapshot, null);
 
@@ -718,6 +757,7 @@ final readonly class TaskRepository
                        AND lease_until < clock_timestamp() - make_interval(secs => ?)
                      FOR UPDATE SKIP LOCKED",
                     [$taskId, $grace],
+                    false,
                 );
                 if (! is_object($lockedRow)) {
                     return false;
@@ -735,12 +775,14 @@ final readonly class TaskRepository
                              lease_until = NULL,
                              assigned_workstation_id = NULL,
                              assigned_profile_name = NULL,
+                             multipart_upload = NULL,
                              updated_at = clock_timestamp()
                          WHERE id = ? AND status = 'leased'",
                         [$taskId],
                     );
 
                     if ($updated === 1) {
+                        $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
                         $this->outbox->workAvailable($lockedTask->route_pool_key);
 
                         return true;
@@ -756,6 +798,7 @@ final readonly class TaskRepository
                          lease_until = NULL,
                          assigned_workstation_id = NULL,
                          assigned_profile_name = NULL,
+                         multipart_upload = NULL,
                          error_code = 'lease_attempts_exhausted',
                          error_detail = ?,
                          updated_at = clock_timestamp()
@@ -767,7 +810,6 @@ final readonly class TaskRepository
                     return false;
                 }
 
-                $becameFailed = true;
                 $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
                 $fresh = $this->findById($taskId) ?? $lockedTask;
                 $this->observer?->onFailed($this->observerSnapshot($fresh, $lockedTask), 'lease_attempts_exhausted', $detail);
@@ -777,7 +819,7 @@ final readonly class TaskRepository
 
             if ($changed) {
                 $expiredCount++;
-                if ($becameFailed && $abortTarget !== null) {
+                if ($abortTarget !== null) {
                     $this->bestEffortAbortMultipart($abortTarget['key'], $abortTarget['upload_id']);
                 }
             }
@@ -923,7 +965,7 @@ final readonly class TaskRepository
 
     private function bestEffortAbortMultipart(string $key, string $uploadId): void
     {
-        if ($this->multipartStorage === null || ! $this->multipartStorage->isEnabled()) {
+        if ($this->multipartStorage === null) {
             return;
         }
 

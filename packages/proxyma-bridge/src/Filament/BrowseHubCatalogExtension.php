@@ -36,6 +36,15 @@ use Proxyma\Filament\Contracts\CatalogExtension;
 #[Api(since: '1.0')]
 final readonly class BrowseHubCatalogExtension implements CatalogExtension
 {
+    /** @var list<string> */
+    private const array SYSTEM_METADATA_KEYS = [
+        'driver_kind',
+        'desired_running',
+        'allow_direct',
+        'cookie_sync_domains',
+        'default_challenge_profile',
+    ];
+
     public function __construct(
         private ConnectionInterface $db,
         private CatalogAuthRunner $auth,
@@ -114,7 +123,8 @@ final readonly class BrowseHubCatalogExtension implements CatalogExtension
                         TextInput::make('browser_profile_name')
                             ->label('Profile name')
                             ->placeholder('e.g. bh-main-01')
-                            ->maxLength(48),
+                            ->maxLength(48)
+                            ->regex('/^[a-z0-9-]{1,48}$/'),
                         TextInput::make('browser_namespace')
                             ->label('Namespace')
                             ->default(WorkstationSyncService::DEFAULT_NAMESPACE)
@@ -261,7 +271,11 @@ final readonly class BrowseHubCatalogExtension implements CatalogExtension
             $decoded = json_decode($binding->metadata, true);
             if (is_array($decoded)) {
                 foreach ($decoded as $k => $v) {
-                    $metadata[(string) $k] = is_scalar($v) ? (string) $v : (string) json_encode($v, JSON_UNESCAPED_UNICODE);
+                    $key = (string) $k;
+                    if (in_array($key, self::SYSTEM_METADATA_KEYS, true)) {
+                        continue;
+                    }
+                    $metadata[$key] = is_scalar($v) ? (string) $v : (string) json_encode($v, JSON_UNESCAPED_UNICODE);
                 }
             }
         }
@@ -293,10 +307,14 @@ final readonly class BrowseHubCatalogExtension implements CatalogExtension
             : WorkstationSyncService::DEFAULT_NAMESPACE;
 
         $metadata = null;
-        if (is_array($formData['browser_metadata'] ?? null) && $formData['browser_metadata'] !== []) {
+        if (array_key_exists('browser_metadata', $formData) && is_array($formData['browser_metadata'])) {
             $metadata = [];
             foreach ($formData['browser_metadata'] as $key => $value) {
-                $metadata[(string) $key] = $value;
+                $stringKey = (string) $key;
+                if ($stringKey === '' || in_array($stringKey, self::SYSTEM_METADATA_KEYS, true)) {
+                    continue;
+                }
+                $metadata[$stringKey] = $value;
             }
         }
 

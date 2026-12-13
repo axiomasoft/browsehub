@@ -163,10 +163,10 @@ final class ProfileBindingsRelationManager extends RelationManager
                             ? $data['route_ref']
                             : null;
 
-                        $metadata = ['driver_kind' => $driverKind];
-                        if ($allowDirect) {
-                            $metadata['allow_direct'] = true;
-                        }
+                        $metadata = [
+                            'driver_kind' => $driverKind,
+                            'allow_direct' => $allowDirect,
+                        ];
 
                         try {
                             app(WorkstationSyncService::class)->bindProfile(
@@ -262,14 +262,19 @@ final class ProfileBindingsRelationManager extends RelationManager
                     ->icon(Heroicon::OutlinedLinkSlash)
                     ->color('danger')
                     ->authorize(fn (): bool => BrowseHubAccess::canPerform('update', $this->ownerWorkstation()))
-                    ->visible(static fn (ProfileBinding $record): bool => $record->route_ref !== null)
+                    ->visible(static fn (ProfileBinding $record): bool => $record->route_ref !== null || $record->allowDirect())
                     ->requiresConfirmation()
                     ->modalDescription(__('browsehub-filament::browsehub.modals.unbind_description'))
                     ->action(function (ProfileBinding $record): void {
                         $owner = $this->ownerWorkstation();
                         BrowseHubAccess::authorize('update', $owner);
                         try {
-                            app(WorkstationSyncService::class)->bindProfile($owner->id, $record->profile_name, null);
+                            app(WorkstationSyncService::class)->bindProfile(
+                                workstationId: $owner->id,
+                                profileName: $record->profile_name,
+                                routeRef: null,
+                                namespace: $record->namespace,
+                            );
                             $this->routeLabelsCache = null;
 
                             Notification::make()

@@ -177,4 +177,23 @@ final readonly class StaticProxyOptions
             routes: $routes,
         );
     }
+
+    /** @return array<string, mixed> */
+    public function __debugInfo(): array
+    {
+        $sanitizedRoutes = [];
+        foreach ($this->routes as $routeRef => $route) {
+            $sanitizedRoutes[$routeRef] = [
+                ...$route,
+                'username' => $route['username'] !== null ? '[redacted]' : null,
+                'password' => $route['password'] !== null ? '[redacted]' : null,
+            ];
+        }
+
+        return [
+            'enforceUniqueRoutePerWorkstation' => $this->enforceUniqueRoutePerWorkstation,
+            'pools' => $this->pools,
+            'routes' => $sanitizedRoutes,
+        ];
+    }
 }

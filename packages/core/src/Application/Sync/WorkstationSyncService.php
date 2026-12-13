@@ -21,6 +21,7 @@ use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Packman\Attributes\Api;
 use Psr\Log\LoggerInterface;
+use RuntimeException;
 use SensitiveParameter;
 
 /**
@@ -48,6 +49,17 @@ final readonly class WorkstationSyncService
         'apply_failed',
         'unbound',
     ];
+
+    /** @var list<string> */
+    private const array SYSTEM_METADATA_KEYS = [
+        'driver_kind',
+        'desired_running',
+        'allow_direct',
+        'cookie_sync_domains',
+        'default_challenge_profile',
+    ];
+
+    private const int CONFIG_CAS_MAX_ATTEMPTS = 3;
 
     public function __construct(
         private ConnectionInterface $db,
@@ -208,7 +220,24 @@ final readonly class WorkstationSyncService
             }
 
             $existing = $this->workstations->findBinding($workstationId, $profileName, lockForUpdate: true);
-            $effectiveMeta = $metadata ?? ($existing !== null ? $existing->metadata : []);
+            $existingMeta = $existing !== null ? $existing->metadata : [];
+            if ($metadata === null) {
+                $effectiveMeta = $existingMeta;
+                if ($routeRef === null) {
+                    unset($effectiveMeta['allow_direct']);
+                }
+            } else {
+                $preservedSystem = array_intersect_key($existingMeta, array_flip(self::SYSTEM_METADATA_KEYS));
+                $effectiveMeta = array_replace($preservedSystem, $metadata);
+                if ($routeRef === null && ($metadata['allow_direct'] ?? false) !== true) {
+                    unset($effectiveMeta['allow_direct']);
+                } elseif (array_key_exists('allow_direct', $metadata) && $metadata['allow_direct'] !== true) {
+                    unset($effectiveMeta['allow_direct']);
+                }
+                if (array_key_exists('desired_running', $metadata) && $metadata['desired_running'] === null) {
+                    unset($effectiveMeta['desired_running']);
+                }
+            }
             $allowDirect = ($effectiveMeta['allow_direct'] ?? false) === true;
             $encodedMeta = json_encode($effectiveMeta, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
             $now = gmdate('Y-m-d H:i:sP');
@@ -293,19 +322,23 @@ final readonly class WorkstationSyncService
         $routeRef = $binding->route_ref;
         $allowDirect = $binding->allowDirect();
         $wsPoolKey = $workstation->route_pool_key;
+        /** @var array<string, RouteDescriptor>|null $requestedPoolByRef */
+        $requestedPoolByRef = null;
+        $routeDescriptor = null;
 
         if ($requestedPoolKey !== null && $requestedPoolKey !== '') {
             if ($wsPoolKey !== null && $wsPoolKey !== '' && $wsPoolKey !== $requestedPoolKey) {
                 return ['eligible' => false, 'reason' => 'wrong_route_pool', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
             }
             if ($routeRef !== null) {
-                $activePoolRoutes = array_map(
-                    static fn (RouteDescriptor $r): string => $r->routeRef,
-                    $this->proxyProvider->listActiveRoutesForPool($requestedPoolKey, includeDirect: $allowDirect),
-                );
-                if (! in_array($routeRef, $activePoolRoutes, true)) {
+                $requestedPoolByRef = [];
+                foreach ($this->proxyProvider->listActiveRoutesForPool($requestedPoolKey, includeDirect: $allowDirect) as $poolRoute) {
+                    $requestedPoolByRef[$poolRoute->routeRef] = $poolRoute;
+                }
+                if (! isset($requestedPoolByRef[$routeRef])) {
                     return ['eligible' => false, 'reason' => 'wrong_route_pool', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
                 }
+                $routeDescriptor = $requestedPoolByRef[$routeRef];
             } elseif (! $allowDirect || ($requestedPoolKey !== 'direct' && $wsPoolKey !== $requestedPoolKey)) {
                 return ['eligible' => false, 'reason' => 'wrong_route_pool', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
             }
@@ -313,14 +346,23 @@ final readonly class WorkstationSyncService
 
         $removedFromProfile = false;
         if ($binding->auto_managed && $wsPoolKey !== null && $wsPoolKey !== '' && $routeRef !== null) {
-            $activeProxyRefs = array_map(
-                static fn (RouteDescriptor $r): string => $r->routeRef,
-                $this->proxyProvider->listActiveRoutesForPool($wsPoolKey, includeDirect: false),
-            );
-            $removedFromProfile = ! in_array($routeRef, $activeProxyRefs, true);
+            if ($requestedPoolByRef !== null && $requestedPoolKey === $wsPoolKey && ! $allowDirect) {
+                $removedFromProfile = ! isset($requestedPoolByRef[$routeRef]);
+            } else {
+                $wsPoolByRef = [];
+                foreach ($this->proxyProvider->listActiveRoutesForPool($wsPoolKey, includeDirect: false) as $poolRoute) {
+                    $wsPoolByRef[$poolRoute->routeRef] = $poolRoute;
+                }
+                $removedFromProfile = ! isset($wsPoolByRef[$routeRef]);
+                if ($routeDescriptor === null && isset($wsPoolByRef[$routeRef])) {
+                    $routeDescriptor = $wsPoolByRef[$routeRef];
+                }
+            }
         }
 
-        $routeDescriptor = $routeRef !== null ? $this->proxyProvider->describeRoute($routeRef) : null;
+        if ($routeRef !== null && $routeDescriptor === null) {
+            $routeDescriptor = $this->proxyProvider->describeRoute($routeRef);
+        }
         $descriptor = $this->computeDesiredDescriptor(
             $binding->binding_revision,
             $routeRef,
@@ -401,25 +443,10 @@ final readonly class WorkstationSyncService
         $profiles = [];
         $bindingsTable = $this->workstations->table('profile_bindings');
         foreach ($bindings as $binding) {
-            $routeRef = $binding->route_ref;
-            $removedFromProfile = $binding->auto_managed
-                && $poolMemberRefs !== null
-                && $routeRef !== null
-                && ! in_array($routeRef, $poolMemberRefs, true);
-
-            $routeDescriptor = $routeRef !== null ? ($routeDescriptors[$routeRef] ?? null) : null;
-            $entry = $this->buildProfileConfigEntry($binding, $routeDescriptor, $removedFromProfile);
-
-            if ($binding->desired_generation !== $entry['desired_generation']) {
-                $this->db->table($bindingsTable)
-                    ->where('id', $binding->id)
-                    ->update([
-                        'desired_generation' => $entry['desired_generation'],
-                        'updated_at' => $this->nowExpr(),
-                    ]);
+            $entry = $this->syncProfileConfigEntry($binding, $bindingsTable, $poolMemberRefs, $routeDescriptors);
+            if ($entry !== null) {
+                $profiles[] = $entry;
             }
-
-            $profiles[] = $entry;
         }
 
         return [
@@ -441,7 +468,7 @@ final readonly class WorkstationSyncService
     public function reconcileBindingsForWorkstation(string $workstationId): void
     {
         $this->db->transaction(function () use ($workstationId): void {
-            $workstation = $this->workstations->findById($workstationId);
+            $workstation = $this->workstations->lockById($workstationId);
             if ($workstation === null) {
                 throw new DomainException("Workstation not found: {$workstationId}");
             }
@@ -452,7 +479,12 @@ final readonly class WorkstationSyncService
                 $poolMemberRefs = $this->reconcileRoutePoolBindings($workstationId, $poolKey);
             }
 
-            $bindings = $this->workstations->bindingsForWorkstation($workstationId);
+            $bindingsQuery = ProfileBinding::on($this->workstations->connectionName())
+                ->where('workstation_id', $workstationId);
+            $bindingsQuery->getQuery()->orderBy('id')->lockForUpdate();
+            /** @var list<ProfileBinding> $bindings */
+            $bindings = $bindingsQuery->get()->all();
+
             $routeRefs = array_values(array_unique(array_filter(
                 array_map(static fn (ProfileBinding $b): ?string => $b->route_ref, $bindings),
                 static fn (?string $r): bool => $r !== null && $r !== '',
@@ -477,12 +509,18 @@ final readonly class WorkstationSyncService
                 );
 
                 if ($binding->desired_generation !== $descriptor['generation']) {
-                    $this->db->table($bindingsTable)
+                    $cas = $this->db->table($bindingsTable)
                         ->where('id', $binding->id)
-                        ->update([
-                            'desired_generation' => $descriptor['generation'],
-                            'updated_at' => $this->nowExpr(),
-                        ]);
+                        ->where('binding_revision', $binding->binding_revision);
+                    if ($binding->desired_generation === null) {
+                        $cas->whereNull('desired_generation');
+                    } else {
+                        $cas->where('desired_generation', $binding->desired_generation);
+                    }
+                    $cas->update([
+                        'desired_generation' => $descriptor['generation'],
+                        'updated_at' => $this->nowExpr(),
+                    ]);
                 }
             }
 
@@ -504,20 +542,55 @@ final readonly class WorkstationSyncService
 
         $this->db->transaction(function () use ($routeRefs, $applyStatus, $reason): void {
             $bindingsTable = $this->workstations->table('profile_bindings');
+            $wsTable = $this->workstations->table('workstations');
             $bindings = $this->db->table($bindingsTable)
                 ->whereIn('route_ref', $routeRefs)
+                ->orderBy('id')
                 ->lockForUpdate()
-                ->get(['id', 'workstation_id', 'route_ref', 'binding_revision', 'metadata']);
+                ->get(['id', 'workstation_id', 'route_ref', 'auto_managed', 'binding_revision', 'desired_generation', 'apply_status', 'metadata']);
 
             if ($bindings->isEmpty()) {
                 return;
             }
 
+            $workstationIds = array_values(array_unique(array_filter(
+                $bindings->pluck('workstation_id')->all(),
+                static fn (mixed $id): bool => is_string($id) && $id !== '',
+            )));
+
+            /** @var array<string, ?string> $workstationPools */
+            $workstationPools = [];
+            if ($workstationIds !== []) {
+                $wsRows = $this->db->table($wsTable)
+                    ->whereIn('id', $workstationIds)
+                    ->get(['id', 'route_pool_key']);
+                foreach ($wsRows as $wsRow) {
+                    $wsId = self::rowString($wsRow->id);
+                    $workstationPools[$wsId] = is_string($wsRow->route_pool_key ?? null) && $wsRow->route_pool_key !== ''
+                        ? $wsRow->route_pool_key
+                        : null;
+                }
+            }
+
             $descriptors = $this->proxyProvider->describeRoutes($routeRefs);
+            /** @var array<string, list<string>> $poolMembersCache */
+            $poolMembersCache = [];
             $affectedStations = [];
 
             foreach ($bindings as $binding) {
                 $routeRef = is_string($binding->route_ref ?? null) ? $binding->route_ref : null;
+                $wsId = self::rowString($binding->workstation_id);
+                $poolKey = $workstationPools[$wsId] ?? null;
+
+                $removedFromProfile = false;
+                if ((bool) ($binding->auto_managed ?? false) && $poolKey !== null && $routeRef !== null) {
+                    $poolMembersCache[$poolKey] ??= array_map(
+                        static fn (RouteDescriptor $r): string => $r->routeRef,
+                        $this->proxyProvider->listActiveRoutesForPool($poolKey, includeDirect: false),
+                    );
+                    $removedFromProfile = ! in_array($routeRef, $poolMembersCache[$poolKey], true);
+                }
+
                 $meta = is_string($binding->metadata ?? null) && $binding->metadata !== ''
                     ? json_decode($binding->metadata, true)
                     : [];
@@ -527,9 +600,15 @@ final readonly class WorkstationSyncService
                     self::rowInt($binding->binding_revision),
                     $routeRef,
                     $routeRef !== null ? ($descriptors[$routeRef] ?? null) : null,
-                    false,
+                    $removedFromProfile,
                     $allowDirect,
                 );
+
+                $currentDesired = is_string($binding->desired_generation ?? null) ? $binding->desired_generation : null;
+                $currentStatus = is_string($binding->apply_status ?? null) ? $binding->apply_status : '';
+                if ($removedFromProfile && $currentDesired === $descriptor['generation'] && in_array($currentStatus, ['blocked', 'revoked'], true)) {
+                    continue;
+                }
 
                 $this->db->table($bindingsTable)
                     ->where('id', $binding->id)
@@ -539,7 +618,7 @@ final readonly class WorkstationSyncService
                         'updated_at' => $this->nowExpr(),
                     ]);
 
-                $affectedStations[self::rowString($binding->workstation_id)] = true;
+                $affectedStations[$wsId] = true;
             }
 
             if ($affectedStations !== []) {
@@ -597,18 +676,37 @@ final readonly class WorkstationSyncService
                 }
 
                 if ($appliedGen !== null && $this->compareGenerations($appliedGen, $rowDesired) > 0) {
-                    $this->logger->warning('generation_from_future', [
-                        'workstation_id' => $workstationId,
-                        'profile_name' => $profileName,
-                        'incoming' => $appliedGen,
-                        'desired' => $rowDesired,
-                    ]);
+                    $appliedTuple = $this->parseGenerationTuple($appliedGen);
+                    $desiredTuple = $this->parseGenerationTuple($rowDesired);
+                    $isPriorAppliedOnBlockedTruncated = $this->isBlockedGeneration($rowDesired)
+                        && $appliedTuple !== null
+                        && $desiredTuple !== null
+                        && $appliedTuple[0] <= $desiredTuple[0]
+                        && $appliedGen === $currentApplied;
 
-                    return false;
+                    if (! $isPriorAppliedOnBlockedTruncated) {
+                        $this->logger->warning('generation_from_future', [
+                            'workstation_id' => $workstationId,
+                            'profile_name' => $profileName,
+                            'incoming' => $appliedGen,
+                            'desired' => $rowDesired,
+                        ]);
+
+                        return false;
+                    }
                 }
 
                 // Numeric tuples order revisions but do not distinguish mode suffixes.
                 if ($status === 'applied' && ($appliedGen !== $rowDesired || $this->isBlockedGeneration($rowDesired))) {
+                    return false;
+                }
+
+                if (
+                    $appliedGen === null
+                    && $binding->apply_status === 'applied'
+                    && $currentApplied === $rowDesired
+                    && in_array($status, ['apply_failed', 'pending_sync'], true)
+                ) {
                     return false;
                 }
 
@@ -665,7 +763,7 @@ final readonly class WorkstationSyncService
             $bindingsTable = $this->workstations->table('profile_bindings');
             $query = $this->db->table($bindingsTable)
                 ->where('workstation_id', $workstationId)
-                ->orderBy('profile_name');
+                ->orderBy('id');
 
             if ($profileName !== null && trim($profileName) !== '') {
                 $query->where('profile_name', trim($profileName));
@@ -700,6 +798,8 @@ final readonly class WorkstationSyncService
 
                 $updated[] = self::rowString($row->profile_name);
             }
+
+            sort($updated);
 
             if ($updated !== []) {
                 $this->outbox->configurationChanged([$workstationId], 'desired_running_updated');
@@ -739,7 +839,7 @@ final readonly class WorkstationSyncService
             $bindingsTable = $this->workstations->table('profile_bindings');
             $query = $this->db->table($bindingsTable)
                 ->where('workstation_id', $workstationId)
-                ->orderBy('profile_name')
+                ->orderBy('id')
                 ->lockForUpdate();
 
             if ($targetProfile !== null) {
@@ -804,6 +904,8 @@ final readonly class WorkstationSyncService
 
                 $updated[] = self::rowString($binding->profile_name);
             }
+
+            sort($updated);
 
             if ($updated !== []) {
                 $this->outbox->configurationChanged([$workstationId], 'driver_kind_updated');
@@ -951,7 +1053,7 @@ final readonly class WorkstationSyncService
     public function isBlockedGeneration(string $generation): bool
     {
         return preg_match(
-            '/^b\d+(?::r\d+)?(?::e\d+)?(?::c\d+)?:(?:disabled|removed_from_profile|endpoint_retired|unbound|route_missing|direct_forbidden|unsupported_protocol|unhealthy|secret_unavailable|secret_missing)$/',
+            '/^b\d+(?::r\d+)?(?::e\d+)?(?::c\d+)?:(?:disabled|removed_from_profile|endpoint_retired|unbound|route_missing|direct_forbidden|unsupported_protocol|unhealthy|secret_unavailable|secret_missing|route_blocked)$/',
             $generation,
         ) === 1;
     }
@@ -1085,10 +1187,15 @@ final readonly class WorkstationSyncService
         }
 
         $this->db->transaction(function () use ($workstationId, $activeRouteRefs, $descriptors): void {
+            if ($this->workstations->lockById($workstationId) === null) {
+                return;
+            }
+
             $bindingsTable = $this->workstations->table('profile_bindings');
             $existingRefs = $this->db->table($bindingsTable)
                 ->where('workstation_id', $workstationId)
                 ->whereNotNull('route_ref')
+                ->orderBy('id')
                 ->lockForUpdate()
                 ->pluck('route_ref')
                 ->filter(static fn (mixed $id): bool => is_string($id))
@@ -1121,6 +1228,76 @@ final readonly class WorkstationSyncService
         });
 
         return $activeRouteRefs;
+    }
+
+    /**
+     * Builds and CAS-persists a profile config entry, re-reading from writer PDO if a concurrent
+     * writer mutated the binding before the CAS update landed.
+     *
+     * @param  list<string>|null  $poolMemberRefs
+     * @param  array<string, RouteDescriptor>  $routeDescriptors
+     * @return array<string, mixed>|null
+     */
+    private function syncProfileConfigEntry(
+        ProfileBinding $binding,
+        string $bindingsTable,
+        ?array $poolMemberRefs,
+        array $routeDescriptors,
+    ): ?array {
+        $current = $binding;
+
+        for ($attempt = 0; $attempt < self::CONFIG_CAS_MAX_ATTEMPTS; $attempt++) {
+            $routeRef = $current->route_ref;
+            $removedFromProfile = $current->auto_managed
+                && $poolMemberRefs !== null
+                && $routeRef !== null
+                && ! in_array($routeRef, $poolMemberRefs, true);
+
+            $routeDescriptor = null;
+            if ($routeRef !== null) {
+                $routeDescriptor = $attempt === 0
+                    ? ($routeDescriptors[$routeRef] ?? null)
+                    : $this->proxyProvider->describeRoute($routeRef);
+            }
+
+            $entry = $this->buildProfileConfigEntry($current, $routeDescriptor, $removedFromProfile);
+
+            if ($current->desired_generation === $entry['desired_generation']) {
+                return $entry;
+            }
+
+            $cas = $this->db->table($bindingsTable)
+                ->where('id', $current->id)
+                ->where('binding_revision', $current->binding_revision);
+            if ($current->desired_generation === null) {
+                $cas->whereNull('desired_generation');
+            } else {
+                $cas->where('desired_generation', $current->desired_generation);
+            }
+
+            $updated = $cas->update([
+                'desired_generation' => $entry['desired_generation'],
+                'updated_at' => $this->nowExpr(),
+            ]);
+
+            if ($updated === 1) {
+                return $entry;
+            }
+
+            $freshQuery = ProfileBinding::on($this->workstations->connectionName())
+                ->where('id', $current->id);
+            $freshQuery->getQuery()->useWritePdo();
+            $fresh = $freshQuery->first();
+            if (! $fresh instanceof ProfileBinding) {
+                return null;
+            }
+
+            $current = $fresh;
+        }
+
+        throw new RuntimeException(
+            "Concurrent profile binding modification while building config for '{$binding->profile_name}'.",
+        );
     }
 
     /** @return array<string, mixed> */
@@ -1204,8 +1381,20 @@ final readonly class WorkstationSyncService
             return $base;
         }
 
+        $blockReason = $upstream->blockReason ?? 'route_blocked';
+        $blockSuffix = match ($blockReason) {
+            'route_disabled', 'route_retired', 'disabled' => 'disabled',
+            'endpoint_retired' => 'endpoint_retired',
+            'route_missing' => 'route_missing',
+            'direct_route_forbidden', 'direct_forbidden' => 'direct_forbidden',
+            'unsupported_protocol' => 'unsupported_protocol',
+            'route_unhealthy', 'unhealthy' => 'unhealthy',
+            default => 'route_blocked',
+        };
+
         $base['mode'] = 'blocked';
-        $base['block_reason'] = $upstream->blockReason ?? 'route_blocked';
+        $base['desired_generation'] = $descriptor['generation'].':'.$blockSuffix;
+        $base['block_reason'] = $blockReason;
         $base['force_revoke'] = true;
 
         return $base;

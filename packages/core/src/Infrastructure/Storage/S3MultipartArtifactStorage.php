@@ -16,6 +16,7 @@ use DomainException;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Filesystem\FilesystemManager;
+use InvalidArgumentException;
 use Override;
 use Packman\Attributes\Api;
 use Psr\Http\Message\StreamInterface;
@@ -27,6 +28,9 @@ use RuntimeException;
 #[Api(since: '1.0')]
 final readonly class S3MultipartArtifactStorage implements MultipartArtifactStorage
 {
+    // Stays within PHP's 2 MiB php://temp in-memory threshold to avoid spilling large objects to disk.
+    private const int DIGEST_CHUNK_BYTES = 2 * 1024 * 1024;
+
     public function __construct(
         private FilesystemFactory $filesystems,
         private MultipartOptions $options,
@@ -219,7 +223,16 @@ final readonly class S3MultipartArtifactStorage implements MultipartArtifactStor
         }
 
         try {
-            return $body->read($bytes);
+            $buffer = '';
+            while (! $body->eof() && strlen($buffer) < $bytes) {
+                $chunk = $body->read($bytes - strlen($buffer));
+                if ($chunk === '') {
+                    break;
+                }
+                $buffer .= $chunk;
+            }
+
+            return $buffer;
         } finally {
             $body->close();
         }
@@ -236,6 +249,8 @@ final readonly class S3MultipartArtifactStorage implements MultipartArtifactStor
         ?string $detectedExtension = null,
     ): StagedArtifact {
         $adapter = $this->adapter();
+        $this->verifyStagedDigest($adapter, $completed, $sha256, $bytes);
+
         $bucket = $this->bucket($adapter);
         $targetKey = sprintf('%s/committed/%s/%s', $this->options->stagingPrefix, $task->id, $sha256);
         $source = implode('/', array_map(rawurlencode(...), explode('/', $bucket.'/'.$adapter->path($completed->key))));
@@ -254,6 +269,71 @@ final readonly class S3MultipartArtifactStorage implements MultipartArtifactStor
             detectedExtension: $detectedExtension,
             metadata: ['etag' => $completed->etag, 'source_key' => $completed->key],
         );
+    }
+
+    private function verifyStagedDigest(
+        AwsS3V3Adapter $adapter,
+        CompletedMultipart $completed,
+        string $expectedSha256,
+        int $expectedBytes,
+    ): void {
+        if ($expectedBytes < 1 || $completed->sizeBytes !== $expectedBytes) {
+            throw new InvalidArgumentException('sha256_mismatch');
+        }
+
+        $hashCtx = hash_init('sha256');
+        $offset = 0;
+
+        while ($offset < $expectedBytes) {
+            $chunkLimit = min(self::DIGEST_CHUNK_BYTES, $expectedBytes - $offset);
+            $endByte = $offset + $chunkLimit - 1;
+
+            $result = $this->execute($adapter, 'GetObject', $completed->key, [
+                'Range' => "bytes={$offset}-{$endByte}",
+                'IfMatch' => $completed->etag,
+            ]);
+
+            $contentRange = $result->get('ContentRange');
+            if (is_string($contentRange) && preg_match('#^bytes\s+(\d+)-(\d+)/(\d+)$#', $contentRange, $matches) === 1) {
+                if ((int) $matches[1] !== $offset || (int) $matches[2] !== $endByte || (int) $matches[3] !== $expectedBytes) {
+                    throw new InvalidArgumentException('sha256_mismatch');
+                }
+            }
+
+            $body = $result->get('Body');
+            if (! $body instanceof StreamInterface) {
+                throw new RuntimeException('Object storage omitted the multipart content.');
+            }
+
+            $chunkBytes = 0;
+            try {
+                while (! $body->eof() && $chunkBytes < $chunkLimit) {
+                    $chunk = $body->read(min(65536, $chunkLimit - $chunkBytes));
+                    if ($chunk === '') {
+                        break;
+                    }
+                    $chunkBytes += strlen($chunk);
+                    hash_update($hashCtx, $chunk);
+                }
+
+                if ($chunkBytes !== $chunkLimit) {
+                    throw new RuntimeException('Unexpected EOF while verifying multipart object digest.');
+                }
+
+                if (! $body->eof() && $body->read(1) !== '') {
+                    throw new RuntimeException('Object storage ignored bounded Range while verifying multipart digest.');
+                }
+            } finally {
+                $body->close();
+            }
+
+            $offset += $chunkBytes;
+        }
+
+        $actualSha256 = hash_final($hashCtx);
+        if (! hash_equals(strtolower($expectedSha256), $actualSha256)) {
+            throw new InvalidArgumentException('sha256_mismatch');
+        }
     }
 
     #[Override]

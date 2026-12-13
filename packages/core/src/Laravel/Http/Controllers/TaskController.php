@@ -125,6 +125,7 @@ final readonly class TaskController
                 'lease_until' => $claimed->lease_until?->setTimezone('UTC')->format('Y-m-d\TH:i:s\Z'),
                 's3_multipart_enabled' => $this->multipart->isEnabled(),
                 's3_part_size_bytes' => $this->multipartOptions->partSizeBytes,
+                's3_max_bytes' => $this->multipartOptions->maxBytes,
                 'context_payload' => $claimed->context_payload,
             ],
         ], 200, self::NO_STORE);
@@ -144,7 +145,7 @@ final readonly class TaskController
         /** @var array<string, mixed> $validated */
         $validated = $this->validator->make($request->all(), [
             'profile_name' => ['required', 'string', 'regex:/^[a-z0-9-]{1,48}$/'],
-            'lease_attempt' => ['nullable', 'integer', 'min:1'],
+            'lease_attempt' => ['nullable', 'integer', 'min:1', 'max:2147483647'],
             'bytes_transferred' => ['nullable', 'integer', 'min:0'],
             'lease_seconds' => ['nullable', 'integer', 'min:60', 'max:'.$this->tasksOptions->maxLeaseSeconds],
         ])->validate();
@@ -191,7 +192,7 @@ final readonly class TaskController
             'detail' => ['nullable', 'string', 'max:2000'],
             'retryable' => ['required', 'boolean'],
             'profile_name' => ['required', 'string', 'regex:/^[a-z0-9-]{1,48}$/'],
-            'lease_attempt' => ['nullable', 'integer', 'min:1'],
+            'lease_attempt' => ['nullable', 'integer', 'min:1', 'max:2147483647'],
         ])->validate();
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, $validated['lease_attempt'] ?? null);
@@ -331,7 +332,13 @@ final readonly class TaskController
                     'upstream_empty_body' => $this->jsonError('Empty upload payload.', 422, BrowseHubErrorCode::UpstreamEmptyBody->wireCode()),
                     'challenge_blocked' => $this->jsonError('Target blocked by challenge gate.', 422, BrowseHubErrorCode::ChallengeBlocked->wireCode()),
                     'upstream_error_page' => $this->jsonError('Upstream error page rejected.', 422, BrowseHubErrorCode::UpstreamErrorPage->wireCode()),
-                    default => $this->jsonError('Challenge or unexpected HTML payload rejected.', 422, BrowseHubErrorCode::ChallengeOrHtmlPayload->wireCode()),
+                    default => $this->jsonError(
+                        'Challenge or unexpected HTML payload rejected.',
+                        422,
+                        preg_match('/^[a-z0-9_.-]{1,64}$/D', $code) === 1
+                            ? $code
+                            : BrowseHubErrorCode::ChallengeOrHtmlPayload->wireCode(),
+                    ),
                 };
             }
 
@@ -392,7 +399,7 @@ final readonly class TaskController
         /** @var array<string, mixed> $data */
         $data = $this->validator->make($request->all(), [
             'profile_name' => ['required', 'string', 'regex:/^[a-z0-9-]{1,48}$/'],
-            'lease_attempt' => ['nullable', 'integer', 'min:1'],
+            'lease_attempt' => ['nullable', 'integer', 'min:1', 'max:2147483647'],
             'size_bytes' => ['required', 'integer', 'min:1', 'max:'.$this->multipartOptions->maxBytes],
             'sha256' => ['required', 'string', 'regex:/^[0-9a-f]{64}$/D'],
             'part_sha256' => ['required', 'array', 'list', 'min:1', 'max:64'],
@@ -468,7 +475,7 @@ final readonly class TaskController
         $data = $this->validator->make($request->all(), [
             'session_id' => ['required', 'uuid'],
             'profile_name' => ['required', 'string', 'regex:/^[a-z0-9-]{1,48}$/'],
-            'lease_attempt' => ['nullable', 'integer', 'min:1'],
+            'lease_attempt' => ['nullable', 'integer', 'min:1', 'max:2147483647'],
         ])->validate();
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, $data['lease_attempt'] ?? null);
@@ -532,11 +539,15 @@ final readonly class TaskController
         $header = $request->header('X-BrowseHub-Lease-Attempt');
         if (is_string($header) && trim($header) !== '') {
             $trimmed = trim($header);
+            if (! ctype_digit($trimmed) || strlen($trimmed) > 10) {
+                return null;
+            }
+            $parsed = (int) $trimmed;
 
-            return ctype_digit($trimmed) && (int) $trimmed >= 1 ? (int) $trimmed : null;
+            return $parsed >= 1 && $parsed <= 2147483647 ? $parsed : null;
         }
 
-        if (is_int($bodyFallback) && $bodyFallback >= 1) {
+        if (is_int($bodyFallback) && $bodyFallback >= 1 && $bodyFallback <= 2147483647) {
             return $bodyFallback;
         }
 

@@ -7,6 +7,7 @@ namespace BrowseHub\Laravel\Console;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Contracts\Proxy\RouteCatalogUiProvider;
 use BrowseHub\Domain\Enums\DriverKind;
+use BrowseHub\Infrastructure\Repositories\WorkstationRepository;
 use DomainException;
 use Illuminate\Console\Command;
 use Illuminate\Support\Str;
@@ -130,7 +131,15 @@ final class BrowseHubWorkstationCommand extends Command
             return $this->failWith('--workstation and --profile are required for unbind.', self::INVALID);
         }
 
-        $unbound = $sync->bindProfile($workstation, $profile, null);
+        $namespace = WorkstationSyncService::DEFAULT_NAMESPACE;
+        if ($this->laravel->bound(WorkstationRepository::class)) {
+            $existing = $this->laravel->make(WorkstationRepository::class)->findBinding($workstation, $profile);
+            if ($existing !== null) {
+                $namespace = $existing->namespace;
+            }
+        }
+
+        $unbound = $sync->bindProfile($workstation, $profile, null, $namespace);
         $this->line(json_encode($unbound, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
 
         return self::SUCCESS;

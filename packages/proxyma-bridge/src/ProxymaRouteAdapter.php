@@ -107,17 +107,7 @@ final readonly class ProxymaRouteAdapter implements ProxyProvider, RouteCatalogU
         }
 
         return $this->auth->runWithCatalogReadAccess(function () use ($routeRefs): array {
-            $routes = [];
-            foreach (array_unique($routeRefs) as $ref) {
-                $uuid = $this->tryUuid($ref);
-                if ($uuid === null) {
-                    continue;
-                }
-                $route = $this->catalog->findRoute($this->tenant, $uuid);
-                if ($route !== null) {
-                    $routes[] = $route;
-                }
-            }
+            $routes = $this->findUniqueRoutes($routeRefs);
 
             $mapped = [];
             foreach ($this->buildDescriptorsFromRoutes($routes) as $descriptor) {
@@ -240,19 +230,11 @@ final readonly class ProxymaRouteAdapter implements ProxyProvider, RouteCatalogU
         }
 
         return $this->auth->runWithCatalogReadAccess(function () use ($routeRefs): array {
-            $routes = [];
+            $routes = $this->findUniqueRoutes($routeRefs);
             $endpointIds = [];
-            foreach (array_unique($routeRefs) as $ref) {
-                $uuid = $this->tryUuid($ref);
-                if ($uuid === null) {
-                    continue;
-                }
-                $route = $this->catalog->findRoute($this->tenant, $uuid);
-                if ($route !== null) {
-                    $routes[] = $route;
-                    if ($route->endpointId !== null) {
-                        $endpointIds[$route->endpointId->value] = $route->endpointId;
-                    }
+            foreach ($routes as $route) {
+                if ($route->endpointId !== null) {
+                    $endpointIds[$route->endpointId->value] = $route->endpointId;
                 }
             }
 
@@ -278,9 +260,10 @@ final readonly class ProxymaRouteAdapter implements ProxyProvider, RouteCatalogU
     public function listAvailableRoutes(array $excludedRouteRefs = []): array
     {
         return $this->auth->runWithCatalogReadAccess(function () use ($excludedRouteRefs): array {
+            $excludedSet = array_fill_keys($excludedRouteRefs, true);
             $routes = array_values(array_filter(
                 $this->catalog->listActiveRoutes($this->tenant, RouteKind::Proxy),
-                static fn (Route $route): bool => ! in_array($route->id->value, $excludedRouteRefs, true),
+                static fn (Route $route): bool => ! isset($excludedSet[$route->id->value]),
             ));
 
             $endpointIds = [];
@@ -374,6 +357,30 @@ final readonly class ProxymaRouteAdapter implements ProxyProvider, RouteCatalogU
         }
 
         return $route->routeKey;
+    }
+
+    /**
+     * @param  list<string>  $routeRefs
+     * @return list<Route>
+     */
+    private function findUniqueRoutes(array $routeRefs): array
+    {
+        /** @var array<string, true> $seen */
+        $seen = [];
+        $routes = [];
+        foreach ($routeRefs as $ref) {
+            $uuid = $this->tryUuid($ref);
+            if ($uuid === null || isset($seen[$uuid->value])) {
+                continue;
+            }
+            $seen[$uuid->value] = true;
+            $route = $this->catalog->findRoute($this->tenant, $uuid);
+            if ($route !== null) {
+                $routes[] = $route;
+            }
+        }
+
+        return $routes;
     }
 
     private function tryUuid(string $value): ?Uuid

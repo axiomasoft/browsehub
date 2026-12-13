@@ -12,8 +12,9 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
 };
 
-const PART_BYTES: usize = 8 * 1024 * 1024;
-const MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const PART_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PARTS: u64 = 64;
 const CONCURRENT_PARTS: usize = 6;
 type UploadError = (Option<u16>, String);
 
@@ -24,6 +25,8 @@ pub struct Upload<'a> {
     pub profile: &'a str,
     pub lease_attempt: u64,
     pub bytes: u64,
+    pub part_size_bytes: u64,
+    pub max_bytes: u64,
     pub sha256: &'a str,
     pub mode: &'a str,
     pub filename: Option<&'a str>,
@@ -55,9 +58,28 @@ struct PartHeaders {
 }
 
 impl Upload<'_> {
+    fn effective_part_bytes(&self) -> usize {
+        let raw = if self.part_size_bytes == 0 {
+            PART_BYTES as u64
+        } else {
+            self.part_size_bytes
+        };
+        usize::try_from(raw).unwrap_or(PART_BYTES).max(1)
+    }
+
+    fn effective_max_bytes(&self) -> u64 {
+        let configured_max = if self.max_bytes == 0 {
+            MAX_BYTES
+        } else {
+            self.max_bytes
+        };
+        let parts_ceiling = (self.effective_part_bytes() as u64).saturating_mul(MAX_PARTS);
+        configured_max.min(parts_ceiling)
+    }
+
     /// `Ok(None)` allows streaming HTTP upload fallback when multipart is disabled or oversized.
     pub async fn send(&self, client: &Client) -> Result<Option<Value>, UploadError> {
-        if self.bytes > MAX_BYTES {
+        if self.bytes > self.effective_max_bytes() {
             return Ok(None);
         }
         if self.bytes == 0 {
@@ -139,20 +161,22 @@ impl Upload<'_> {
     }
 
     async fn checksums(&self) -> Result<Vec<String>, UploadError> {
+        let part_bytes = self.effective_part_bytes();
         let mut file = File::open(self.path)
             .await
             .map_err(|_| error("multipart_file_open_failed"))?;
-        let mut buffer = vec![0; PART_BYTES.min(self.bytes as usize)];
-        let mut remaining = self.bytes as usize;
+        let initial_buf = (part_bytes as u64).min(self.bytes) as usize;
+        let mut buffer = vec![0; initial_buf];
+        let mut remaining = self.bytes;
         let mut checksums = Vec::new();
         while remaining != 0 {
-            let length = remaining.min(PART_BYTES);
+            let length = (part_bytes as u64).min(remaining) as usize;
             let chunk = &mut buffer[..length];
             file.read_exact(chunk)
                 .await
                 .map_err(|_| error("multipart_file_read_failed"))?;
             checksums.push(STANDARD.encode(Sha256::digest(chunk)));
-            remaining -= length;
+            remaining -= length as u64;
         }
         Ok(checksums)
     }
@@ -164,8 +188,12 @@ impl Upload<'_> {
         part: Part,
         checksum: String,
     ) -> Result<(), UploadError> {
-        let offset = index * PART_BYTES;
-        let length = (self.bytes as usize - offset).min(PART_BYTES);
+        let part_bytes = self.effective_part_bytes() as u64;
+        let offset = (index as u64).saturating_mul(part_bytes);
+        if offset >= self.bytes {
+            return Err(error("multipart_invalid_signed_part"));
+        }
+        let length = (self.bytes - offset).min(part_bytes) as usize;
         let url = Url::parse(&part.url).map_err(|_| error("multipart_invalid_url"))?;
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if !(url.scheme() == "https" || loopback && url.scheme() == "http")
@@ -185,7 +213,7 @@ impl Upload<'_> {
         let mut file = File::open(self.path)
             .await
             .map_err(|_| error("multipart_file_open_failed"))?;
-        file.seek(SeekFrom::Start(offset as u64))
+        file.seek(SeekFrom::Start(offset))
             .await
             .map_err(|_| error("multipart_file_seek_failed"))?;
         let mut chunk = vec![0; length];
@@ -385,6 +413,8 @@ mod tests {
             profile: "test-profile",
             lease_attempt: 7,
             bytes: payload.len() as u64,
+            part_size_bytes: PART_BYTES as u64,
+            max_bytes: MAX_BYTES,
             sha256: &sha,
             mode: "browser_fetch",
             filename: None,

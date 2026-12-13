@@ -4,16 +4,20 @@ declare(strict_types=1);
 
 namespace BrowseHub\Application\Tasks;
 
+use BrowseHub\Contracts\Challenges\ChallengeProfileProvider;
 use BrowseHub\Contracts\Challenges\PayloadValidator;
 use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
 use BrowseHub\Domain\Dto\CompletedMultipart;
 use BrowseHub\Domain\Dto\PayloadValidationResult;
 use BrowseHub\Domain\Dto\StagedArtifact;
+use BrowseHub\Errors\BrowseHubErrorCode;
+use BrowseHub\Infrastructure\Challenges\ChallengeProfileValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
 use DomainException;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Packman\Attributes\Api;
 
 /**
@@ -27,6 +31,7 @@ final readonly class MultipartUploadService
         private MultipartArtifactStorage $storage,
         private PayloadValidator $validator,
         private ?ArtifactStorage $artifactStorage = null,
+        private ?ChallengeProfileProvider $challengeProfiles = null,
     ) {}
 
     public function isEnabled(): bool
@@ -169,6 +174,11 @@ final readonly class MultipartUploadService
 
         $session = $task->multipart_upload;
         if (! is_array($session) || ($session['session_id'] ?? null) !== $sessionId) {
+            $ownership = $this->tasks->checkUploadOwnership($taskId, $workstationId, $profileName, $leaseAttempt);
+            if ($ownership['outcome'] !== 'ok') {
+                return ['outcome' => $ownership['outcome']];
+            }
+
             return ['outcome' => 'multipart_not_found'];
         }
 
@@ -230,23 +240,46 @@ final readonly class MultipartUploadService
             return ['outcome' => 'multipart_incomplete', 'error' => $error->getMessage()];
         }
 
-        $prefix = $this->storage->readPrefix($completed, 8192);
-        $detectedMime = $this->detectMime($prefix, is_string($session['content_type'] ?? null) ? $session['content_type'] : null);
-        $validation = $this->validator->validate($task, $prefix, $detectedMime, $task->allow_html);
-        if (! $validation->valid) {
-            $this->safeDeleteStaging($completed);
-
-            return ['outcome' => 'validation_failed', 'validation' => $validation];
-        }
-
-        $filename = is_string($session['filename'] ?? null) && $session['filename'] !== ''
-            ? $session['filename']
-            : ($task->expected_filename ?? 'artifact.bin');
-
-        $staged = $this->storage->promoteStaged($task, $completed, $sha256, $bytes, $filename, $detectedMime);
+        $staged = null;
         $committed = false;
+        $deleteStaging = false;
 
         try {
+            $prefixBytes = $this->resolvePrefixBytes($task);
+            $prefix = $this->storage->readPrefix($completed, $prefixBytes);
+            $detectedMime = $this->detectMime($prefix, is_string($session['content_type'] ?? null) ? $session['content_type'] : null);
+            $validation = $this->validator->validate($task, $prefix, $detectedMime, $task->allow_html);
+            if (! $validation->valid) {
+                $deleteStaging = true;
+
+                return ['outcome' => 'validation_failed', 'validation' => $validation];
+            }
+
+            $filename = is_string($session['filename'] ?? null) && $session['filename'] !== ''
+                ? $session['filename']
+                : ($task->expected_filename ?? 'artifact.bin');
+
+            try {
+                $staged = $this->storage->promoteStaged($task, $completed, $sha256, $bytes, $filename, $detectedMime);
+            } catch (InvalidArgumentException $error) {
+                if ($error->getMessage() === 'sha256_mismatch') {
+                    $deleteStaging = true;
+
+                    return [
+                        'outcome' => 'validation_failed',
+                        'validation' => PayloadValidationResult::rejected(
+                            BrowseHubErrorCode::Sha256Mismatch->wireCode(),
+                            'Uploaded payload SHA-256 mismatch.',
+                            'sha256_mismatch',
+                        ),
+                    ];
+                }
+
+                throw $error;
+            }
+
+            $deleteStaging = true;
+
             $persisted = $this->tasks->markUploaded(
                 taskId: $taskId,
                 workstationId: $workstationId,
@@ -275,10 +308,12 @@ final readonly class MultipartUploadService
                 ],
             ];
         } finally {
-            if (! $committed) {
+            if ($staged !== null && ! $committed) {
                 $this->safeCleanupPromoted($staged);
             }
-            $this->safeDeleteStaging($completed);
+            if ($deleteStaging) {
+                $this->safeDeleteStaging($completed);
+            }
         }
     }
 
@@ -325,16 +360,56 @@ final readonly class MultipartUploadService
         }
     }
 
-    private function detectMime(string $prefix, ?string $fallback): string
+    private function resolvePrefixBytes(Task $task): int
     {
-        if (class_exists(\finfo::class)) {
-            $finfo = new \finfo(FILEINFO_MIME_TYPE);
-            $detected = $finfo->buffer($prefix);
-            if (is_string($detected) && $detected !== '') {
-                return $detected;
+        $bytes = 8192;
+        if ($this->challengeProfiles !== null && $task->challenge_profile_key !== null && $task->challenge_profile_key !== '') {
+            $profile = $this->challengeProfiles->find($task->challenge_profile_key);
+            if ($profile !== null) {
+                $bytes = $profile->bodyPrefixBytes;
             }
         }
 
-        return $fallback !== null && $fallback !== '' ? $fallback : 'application/octet-stream';
+        return max(
+            ChallengeProfileValidator::MIN_PREFIX_BYTES,
+            min(ChallengeProfileValidator::MAX_PREFIX_BYTES, $bytes),
+        );
+    }
+
+    private function detectMime(string $prefix, ?string $fallback): string
+    {
+        $detected = null;
+        if (class_exists(\finfo::class)) {
+            $finfo = new \finfo(FILEINFO_MIME_TYPE);
+            $bufferMime = $finfo->buffer($prefix);
+            if (is_string($bufferMime) && $bufferMime !== '') {
+                $detected = $bufferMime;
+            }
+        }
+
+        $mime = $detected ?? ($fallback !== null && $fallback !== '' ? $fallback : 'application/octet-stream');
+
+        return $this->preserveCharsetForTextMime($mime, $fallback);
+    }
+
+    private function preserveCharsetForTextMime(string $mime, ?string $fallback): string
+    {
+        if ($fallback === null || $fallback === '' || str_contains($mime, ';')) {
+            return $mime;
+        }
+
+        $base = strtolower(trim(explode(';', $mime, 2)[0]));
+        $isTextual = str_starts_with($base, 'text/')
+            || in_array($base, ['application/xml', 'application/rss+xml'], true);
+
+        if (! $isTextual) {
+            return $mime;
+        }
+
+        if (preg_match('/;\s*charset\s*=\s*"?([a-zA-Z0-9._-]+)"?/i', $fallback, $matches) === 1) {
+            return sprintf('%s; charset=%s', $base, $matches[1]);
+        }
+
+        return $mime;
     }
 }

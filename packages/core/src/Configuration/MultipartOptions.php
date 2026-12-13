@@ -113,4 +113,46 @@ final readonly class MultipartOptions
             diskConfig: $diskConfig,
         );
     }
+
+    /** @return array<string, mixed> */
+    public function __debugInfo(): array
+    {
+        return [
+            'enabled' => $this->enabled,
+            'uploadEndpoint' => $this->uploadEndpoint,
+            'disk' => $this->disk,
+            'partSizeBytes' => $this->partSizeBytes,
+            'maxBytes' => $this->maxBytes,
+            'uploadTtlSeconds' => $this->uploadTtlSeconds,
+            'stagingPrefix' => $this->stagingPrefix,
+            'diskConfig' => $this->diskConfig !== null ? self::redactDiskConfig($this->diskConfig) : null,
+        ];
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $config
+     * @return array<array-key, mixed>
+     */
+    private static function redactDiskConfig(array $config): array
+    {
+        $redacted = [];
+        foreach ($config as $key => $value) {
+            if (
+                is_string($key)
+                && in_array(
+                    strtolower($key),
+                    ['key', 'secret', 'token', 'password', 'access_key', 'access_key_id', 'secret_key', 'secret_access_key', 'session_token'],
+                    true,
+                )
+            ) {
+                $redacted[$key] = $value !== null && $value !== '' ? '[redacted]' : $value;
+            } elseif (is_array($value)) {
+                $redacted[$key] = self::redactDiskConfig($value);
+            } else {
+                $redacted[$key] = $value;
+            }
+        }
+
+        return $redacted;
+    }
 }

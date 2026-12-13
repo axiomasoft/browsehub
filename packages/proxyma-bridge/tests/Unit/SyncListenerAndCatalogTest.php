@@ -65,6 +65,7 @@ it('implements ShouldHandleEventsAfterCommit and processes all 6 Proxyma catalog
 
     $emptySyncBuilder = Mockery::mock(Builder::class);
     $emptySyncBuilder->shouldReceive('whereIn')->andReturnSelf();
+    $emptySyncBuilder->shouldReceive('orderBy')->andReturnSelf();
     $emptySyncBuilder->shouldReceive('lockForUpdate')->andReturnSelf();
     $emptySyncBuilder->shouldReceive('get')->andReturn(collect());
 

@@ -170,11 +170,11 @@ it('enforces UploadLockGuard advisory locking on pgsql connections and no-op oth
     $pgConn = Mockery::mock(Connection::class);
     $pgConn->shouldReceive('getDriverName')->andReturn('pgsql');
     $pgConn->shouldReceive('selectOne')
-        ->with('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired', ['browsehub.test:task-1'])
+        ->with('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired', ['browsehub.test:task-1'], false)
         ->once()
         ->andReturn((object) ['acquired' => false]);
     $pgConn->shouldReceive('select')
-        ->with('SELECT pg_advisory_unlock(hashtextextended(?, 0))', ['browsehub.test:task-1'])
+        ->with('SELECT pg_advisory_unlock(hashtextextended(?, 0))', ['browsehub.test:task-1'], false)
         ->once()
         ->andReturn([]);
 

@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace BrowseHub\Infrastructure\Storage;
 
 use BrowseHub\Configuration\StorageOptions;
+use BrowseHub\Contracts\Challenges\ChallengeProfileProvider;
 use BrowseHub\Contracts\Challenges\PayloadValidator;
 use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Domain\Dto\StoredArtifact;
+use BrowseHub\Infrastructure\Challenges\ChallengeProfileValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
 use InvalidArgumentException;
@@ -28,6 +30,7 @@ final readonly class FlysystemArtifactStorage implements ArtifactStorage
         private FilesystemFactory $filesystems,
         private StorageOptions $options,
         private PayloadValidator $validator,
+        private ?ChallengeProfileProvider $challengeProfiles = null,
     ) {}
 
     #[Override]
@@ -52,6 +55,7 @@ final readonly class FlysystemArtifactStorage implements ArtifactStorage
             $hashCtx = hash_init('sha256');
             $bytes = 0;
             $prefix = '';
+            $prefixLimit = $this->resolvePrefixBytes($task);
 
             while (! feof($stream)) {
                 $chunk = fread($stream, self::CHUNK_BYTES);
@@ -65,8 +69,8 @@ final readonly class FlysystemArtifactStorage implements ArtifactStorage
                 if ($bytes > $expectedBytes || $bytes > $task->max_bytes) {
                     throw new InvalidArgumentException('payload_too_large');
                 }
-                if (strlen($prefix) < 8192) {
-                    $prefix .= substr($chunk, 0, 8192 - strlen($prefix));
+                if (strlen($prefix) < $prefixLimit) {
+                    $prefix .= substr($chunk, 0, $prefixLimit - strlen($prefix));
                 }
                 hash_update($hashCtx, $chunk);
                 if (fwrite($spool, $chunk) === false) {
@@ -144,6 +148,22 @@ final readonly class FlysystemArtifactStorage implements ArtifactStorage
         if ($disk->exists($staged->stagingKey)) {
             $disk->delete($staged->stagingKey);
         }
+    }
+
+    private function resolvePrefixBytes(Task $task): int
+    {
+        $bytes = 8192;
+        if ($this->challengeProfiles !== null && $task->challenge_profile_key !== null && $task->challenge_profile_key !== '') {
+            $profile = $this->challengeProfiles->find($task->challenge_profile_key);
+            if ($profile !== null) {
+                $bytes = $profile->bodyPrefixBytes;
+            }
+        }
+
+        return max(
+            ChallengeProfileValidator::MIN_PREFIX_BYTES,
+            min(ChallengeProfileValidator::MAX_PREFIX_BYTES, $bytes),
+        );
     }
 
     private function detectMime(string $prefix, ?string $fallback): string

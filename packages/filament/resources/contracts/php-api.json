@@ -1040,6 +1040,16 @@
             "uses": [],
             "doc": [],
             "methods": {
+                "canView": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "bool",
+                    "doc": []
+                },
                 "getStats": {
                     "visibility": "protected",
                     "static": false,

@@ -238,6 +238,8 @@ pub struct TaskPayload {
     #[serde(default)]
     pub s3_part_size_bytes: Option<u64>,
     #[serde(default)]
+    pub s3_max_bytes: Option<u64>,
+    #[serde(default)]
     pub context_payload: Value,
 }
 

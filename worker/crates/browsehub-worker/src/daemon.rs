@@ -16,7 +16,7 @@ use browsehub_core::multipart_upload;
 use browsehub_core::os;
 use browsehub_core::profiles::{self, ProfileConfig};
 use browsehub_core::protocol::{
-    self, AckPayload, AckProfileItem, ChallengeProfile, HEADER_CONTENT_SHA256,
+    self, AckPayload, AckProfileItem, AckResponse, ChallengeProfile, HEADER_CONTENT_SHA256,
     HEADER_FILENAME_BASE64, HEADER_HTTP_CONTENT_TYPE, HEADER_LEASE_ATTEMPT, HEADER_PROFILE_NAME,
     HEADER_PROTOCOL, HEADER_TRANSFER_MODE, NextTaskRequest, NextTaskResponse, PROTOCOL_VERSION,
     ProfileSpec, WorkstationConfigResponse,
@@ -89,6 +89,8 @@ struct ActiveDownloadJob {
     expected_filename: Option<String>,
     allowed_redirect_hosts: Vec<String>,
     max_bytes: u64,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     operation_kind: String,
     allow_html: bool,
     challenge_profile: ChallengeProfile,
@@ -934,6 +936,8 @@ async fn stream_upload_task_artifact(
     server_lease_attempt: u64,
     file_path: PathBuf,
     size_bytes: u64,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     sha256_hex: String,
     transfer_mode: &'static str,
     filename: Option<String>,
@@ -1088,6 +1092,8 @@ async fn stream_upload_task_artifact(
                 profile: &profile,
                 lease_attempt: server_lease_attempt,
                 bytes: size_bytes,
+                part_size_bytes: s3_part_size_bytes,
+                max_bytes: s3_max_bytes,
                 sha256: &sha256_hex,
                 mode: transfer_mode,
                 filename: safe_filename.as_deref(),
@@ -1271,6 +1277,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                 server_lease_attempt,
                 upload_cancel,
                 lease_until_ms,
+                s3_part_size_bytes,
+                s3_max_bytes,
                 fallback_filename,
                 fallback_ct,
             ) = {
@@ -1293,6 +1301,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                     job.server_lease_attempt,
                     job.upload_cancel.clone(),
                     job.lease_until_ms,
+                    job.s3_part_size_bytes,
+                    job.s3_max_bytes,
                     job.observed_filename
                         .clone()
                         .or_else(|| job.expected_filename.clone()),
@@ -1345,6 +1355,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                 lease_attempt,
                 server_lease_attempt,
                 committed,
+                s3_part_size_bytes,
+                s3_max_bytes,
                 filename,
                 content_type,
                 upload_cancel,
@@ -1369,6 +1381,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                 upload_cancel,
                 lease_until_ms,
                 max_bytes,
+                s3_part_size_bytes,
+                s3_max_bytes,
                 fallback_filename,
                 allow_html,
                 challenge_profile,
@@ -1393,6 +1407,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                     job.upload_cancel.clone(),
                     job.lease_until_ms,
                     job.max_bytes,
+                    job.s3_part_size_bytes,
+                    job.s3_max_bytes,
                     job.expected_filename.clone(),
                     job.allow_html,
                     job.challenge_profile.clone(),
@@ -1499,6 +1515,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                         server_lease_attempt,
                         staged_path,
                         meta_len,
+                        s3_part_size_bytes,
+                        s3_max_bytes,
                         filename,
                         mime,
                         allow_html,
@@ -1545,6 +1563,8 @@ async fn handle_download_event(runtime: Arc<DaemonRuntime>, evt: Value) -> Value
                                     server_lease_attempt,
                                     staged_path,
                                     meta_len,
+                                    s3_part_size_bytes,
+                                    s3_max_bytes,
                                     filename,
                                     mime,
                                     allow_html,
@@ -1748,6 +1768,8 @@ async fn run_tier2_upload_task(
     server_lease_attempt_bg: u64,
     staged_path: PathBuf,
     size_bytes: u64,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     filename: Option<String>,
     content_type: Option<String>,
     allow_html: bool,
@@ -1864,6 +1886,8 @@ async fn run_tier2_upload_task(
         server_lease_attempt_bg,
         staged_path.clone(),
         verified_size,
+        s3_part_size_bytes,
+        s3_max_bytes,
         sha256_hex.clone(),
         "chrome_downloads",
         filename.clone(),
@@ -1925,6 +1949,8 @@ async fn run_tier1_upload_task(
     lease_attempt: u64,
     server_lease_attempt: u64,
     committed: CommittedUpload,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     filename: Option<String>,
     content_type: Option<String>,
     job_cancel: CancellationToken,
@@ -1937,6 +1963,8 @@ async fn run_tier1_upload_task(
         lease_attempt,
         server_lease_attempt,
         committed,
+        s3_part_size_bytes,
+        s3_max_bytes,
         "mv3_loopback",
         filename,
         content_type,
@@ -1954,6 +1982,8 @@ async fn run_staged_upload_task(
     lease_attempt: u64,
     server_lease_attempt: u64,
     committed: CommittedUpload,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     transfer_mode: &'static str,
     filename: Option<String>,
     content_type: Option<String>,
@@ -1977,6 +2007,8 @@ async fn run_staged_upload_task(
         server_lease_attempt,
         committed.staging_path.clone(),
         committed.size_bytes,
+        s3_part_size_bytes,
+        s3_max_bytes,
         committed.sha256_hex.clone(),
         transfer_mode,
         filename.clone(),
@@ -2052,6 +2084,8 @@ async fn run_driver_download(
     referer_url: Option<String>,
     expected_filename: Option<String>,
     max_bytes: u64,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     lease_until_ms: u64,
     proxy_mode: String,
     local_proxy_port: Option<u16>,
@@ -2126,6 +2160,8 @@ async fn run_driver_download(
                 lease_attempt,
                 server_lease_attempt,
                 committed,
+                s3_part_size_bytes,
+                s3_max_bytes,
                 transfer_mode,
                 final_name,
                 staged.content_type,
@@ -2855,8 +2891,12 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
                 .unwrap_or_default()
                 .to_string();
             let applied_gen = st["applied_generation"].as_str().map(str::to_string);
-            let fingerprint =
-                serde_json::to_string(&json!([applied_gen, effective_status, effective_error]))?;
+            let fingerprint = serde_json::to_string(&json!([
+                desired_gen,
+                applied_gen,
+                effective_status,
+                effective_error
+            ]))?;
             if state.sent_acks.get(profile) == Some(&fingerprint) {
                 continue;
             }
@@ -2878,6 +2918,9 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
     }
 
     if !ack_items.is_empty() {
+        for (prof, _, _) in &ack_items {
+            state.sent_acks.remove(prof);
+        }
         let payload = AckPayload {
             profiles: ack_items.iter().map(|(_, _, item)| item.clone()).collect(),
         };
@@ -2894,8 +2937,15 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
             .await;
         match ack_res {
             Ok(resp) if resp.status().is_success() => {
-                for (prof, fp, _) in ack_items {
-                    state.sent_acks.insert(prof, fp);
+                let updated = resp
+                    .json::<AckResponse>()
+                    .await
+                    .map(|r| r.updated)
+                    .unwrap_or(0);
+                if updated == ack_items.len() as u64 {
+                    for (prof, fp, _) in ack_items {
+                        state.sent_acks.insert(prof, fp);
+                    }
                 }
             }
             Ok(resp) => {
@@ -2948,331 +2998,342 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
         .await;
     }
 
-    let effective_rpk = route_pool_key.as_deref().unwrap_or("direct");
-    if route_pool_key.is_some() || incoming_profiles.iter().any(|item| item.mode == "direct") {
-        for item in incoming_profiles {
-            let profile_name = item.profile_name.as_str();
-            let connected = connected_map.get(profile_name).copied().unwrap_or(false);
-            if !connected {
-                continue;
-            }
-            let Some(st) = status_by_profile.get(profile_name) else {
-                continue;
-            };
-            let is_applied = matches!(st["mode"].as_str(), Some("proxy" | "direct"))
-                && st["apply_status"].as_str() == Some("applied")
-                && st["desired_generation"].is_string()
-                && st["applied_generation"] == st["desired_generation"];
-            if !is_applied {
-                continue;
-            }
+    for item in incoming_profiles {
+        let profile_name = item.profile_name.as_str();
+        let connected = connected_map.get(profile_name).copied().unwrap_or(false);
+        if !connected {
+            continue;
+        }
+        let Some(st) = status_by_profile.get(profile_name) else {
+            continue;
+        };
+        let is_applied = matches!(st["mode"].as_str(), Some("proxy" | "direct"))
+            && st["apply_status"].as_str() == Some("applied")
+            && st["desired_generation"].is_string()
+            && st["applied_generation"] == st["desired_generation"];
+        if !is_applied {
+            continue;
+        }
 
-            let (has_active, tier2_ready) = {
-                let guard = state.runtime.shared.read().await;
-                (
-                    guard.active_downloads.contains_key(profile_name),
-                    guard.tier2_ready_profiles.contains(profile_name),
-                )
-            };
-            if has_active {
-                continue;
-            }
+        let (has_active, tier2_ready) = {
+            let guard = state.runtime.shared.read().await;
+            (
+                guard.active_downloads.contains_key(profile_name),
+                guard.tier2_ready_profiles.contains(profile_name),
+            )
+        };
+        if has_active {
+            continue;
+        }
 
-            let claim = NextTaskRequest {
-                profile_name: profile_name.to_string(),
-                route_pool_key: Some(effective_rpk.to_string()),
-                lease_seconds: DEFAULT_DOWNLOAD_LEASE_SECS,
-                applied_generation: st["applied_generation"].as_str().map(str::to_string),
-                allowed_operations: vec!["fetch_binary".to_string(), "fetch_text".to_string()],
-            };
+        let claim = NextTaskRequest {
+            profile_name: profile_name.to_string(),
+            route_pool_key: route_pool_key.clone(),
+            lease_seconds: DEFAULT_DOWNLOAD_LEASE_SECS,
+            applied_generation: st["applied_generation"].as_str().map(str::to_string),
+            allowed_operations: vec!["fetch_binary".to_string(), "fetch_text".to_string()],
+        };
 
-            let next_resp: NextTaskResponse =
-                if let Some(rpc) = state.runtime.control_rpc.as_ref().filter(|_| using_rpc) {
-                    let claim_val = serde_json::to_value(&claim)?;
-                    match rpc.call("browsehub:next", claim_val).await {
-                        Ok(reply) if reply.status() == reqwest::StatusCode::OK => {
-                            match serde_json::from_value(reply.body) {
-                                Ok(parsed) => parsed,
-                                Err(_) => continue,
-                            }
+        let next_resp: NextTaskResponse =
+            if let Some(rpc) = state.runtime.control_rpc.as_ref().filter(|_| using_rpc) {
+                let claim_val = serde_json::to_value(&claim)?;
+                match rpc.call("browsehub:next", claim_val).await {
+                    Ok(reply) if reply.status() == reqwest::StatusCode::OK => {
+                        match serde_json::from_value(reply.body) {
+                            Ok(parsed) => parsed,
+                            Err(_) => continue,
                         }
-                        _ => continue,
                     }
-                } else {
-                    let Ok(response) = state
-                        .runtime
-                        .control_client
-                        .post(format!(
-                            "{}/api/browsehub/v1/tasks/next",
-                            state.runtime.base_url
-                        ))
-                        .header(reqwest::header::AUTHORIZATION, auth_header.as_str())
-                        .header(reqwest::header::ACCEPT, "application/json")
-                        .header(reqwest::header::USER_AGENT, protocol::user_agent())
-                        .header(HEADER_PROTOCOL, PROTOCOL_VERSION)
-                        .json(&claim)
-                        .send()
-                        .await
-                    else {
-                        continue;
-                    };
-                    if response.status() == reqwest::StatusCode::NO_CONTENT
-                        || !response.status().is_success()
-                    {
-                        continue;
-                    }
-                    let Ok(parsed) = response.json::<NextTaskResponse>().await else {
-                        continue;
-                    };
-                    parsed
-                };
-
-            let Some(task) = next_resp.task else {
-                continue;
-            };
-            let job_id = task.id.clone();
-            let source_url = task.target_url.clone();
-            let server_lease_attempt = task.lease_attempt.max(1);
-
-            let allow_private = env::bool_flag("ALLOW_PRIVATE_TARGETS");
-            if let Err(err) = protocol::validate_outbound_url(&source_url, allow_private) {
-                send_download_fail(
-                    Arc::clone(state.runtime),
-                    job_id,
-                    profile_name.to_string(),
-                    server_lease_attempt,
-                    "source_unavailable".to_string(),
-                    Some(format!("ssrf_rejected: {err}")),
-                    false,
-                    false,
-                )
-                .await;
-                continue;
-            }
-
-            let driver = state.runtime.resolve_driver(profile_name).await;
-            let uses_mv3 = driver.requires_mv3_extension();
-
-            let preferred_tier = task
-                .context_payload
-                .get("preferred_tier")
-                .and_then(Value::as_str)
-                .unwrap_or("mv3_loopback");
-            if uses_mv3
-                && matches!(preferred_tier, "chrome_downloads" | "downloads_api")
-                && !tier2_ready
-            {
-                send_download_fail(
-                    Arc::clone(state.runtime),
-                    job_id,
-                    profile_name.to_string(),
-                    server_lease_attempt,
-                    "source_unavailable".to_string(),
-                    Some("tier2_download_dir_not_confirmed_restart_required".to_string()),
-                    true,
-                    false,
-                )
-                .await;
-                continue;
-            }
-
-            let max_bytes = task.max_bytes.max(1);
-            let operation_kind = task.operation_kind.clone();
-            let allow_html = task.allow_html;
-            let cp_key = task.challenge_profile_key.as_deref().or_else(|| {
-                profile_default_challenge
-                    .get(profile_name)
-                    .and_then(|o| o.as_deref())
-            });
-            let challenge_profile = resolve_challenge_profile(challenge_profiles, cp_key);
-            let detector = Arc::new(
-                ChallengeDetector::from_profile(&challenge_profile)
-                    .unwrap_or_else(|_| ChallengeDetector::default_neutral()),
-            );
-
-            let referer_url = task.referer_url.clone();
-            let expected_filename = task.expected_filename.clone();
-            let allowed_redirect_hosts: Vec<String> = task
-                .allowed_redirect_hosts
-                .iter()
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-            let now_ms = now_unix_ms();
-            let lease_until_ms = task
-                .lease_until
-                .as_deref()
-                .and_then(parse_rfc3339_to_unix_ms)
-                .unwrap_or_else(|| now_ms + DEFAULT_DOWNLOAD_LEASE_SECS * 1000);
-            let ttl_ms = lease_until_ms.saturating_sub(now_ms).max(30_000);
-            let lease_attempt = state.runtime.next_lease_attempt();
-            let lease_token = generate_lease_token();
-
-            let (mode, upload_reg, relative_filename, transport_tier) = if !uses_mv3 {
-                ("driver_direct".to_string(), None, None, "browser_download")
-            } else if matches!(preferred_tier, "chrome_downloads" | "downloads_api") {
-                (
-                    "downloads_api".to_string(),
-                    None,
-                    Some(format!("browsehub-jobs/{job_id}.bin")),
-                    "chrome_downloads",
-                )
-            } else {
-                match state
-                    .runtime
-                    .ingest
-                    .register_job_with_options(
-                        &job_id,
-                        profile_name,
-                        lease_attempt,
-                        max_bytes,
-                        Duration::from_millis(ttl_ms),
-                        allow_html,
-                        Arc::clone(&detector),
-                    )
-                    .await
-                {
-                    Ok(reg) => ("mv3_loopback".to_string(), Some(reg), None, "mv3_loopback"),
-                    Err(err) => {
-                        eprintln!("[daemon] Failed registering ingest job {job_id}: {err}");
-                        continue;
-                    }
+                    _ => continue,
                 }
+            } else {
+                let Ok(response) = state
+                    .runtime
+                    .control_client
+                    .post(format!(
+                        "{}/api/browsehub/v1/tasks/next",
+                        state.runtime.base_url
+                    ))
+                    .header(reqwest::header::AUTHORIZATION, auth_header.as_str())
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .header(reqwest::header::USER_AGENT, protocol::user_agent())
+                    .header(HEADER_PROTOCOL, PROTOCOL_VERSION)
+                    .json(&claim)
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if response.status() == reqwest::StatusCode::NO_CONTENT
+                    || !response.status().is_success()
+                {
+                    continue;
+                }
+                let Ok(parsed) = response.json::<NextTaskResponse>().await else {
+                    continue;
+                };
+                parsed
             };
 
-            upsert_download_task_record(
-                state.db,
-                &job_id,
-                profile_name,
-                &source_url,
-                "leased",
-                None,
-                None,
-                None,
-                expected_filename.as_deref(),
-                None,
-                Some(transport_tier),
+        let Some(task) = next_resp.task else {
+            continue;
+        };
+        let job_id = task.id.clone();
+        let source_url = task.target_url.clone();
+        let server_lease_attempt = task.lease_attempt.max(1);
+
+        let allow_private = env::bool_flag("ALLOW_PRIVATE_TARGETS");
+        if let Err(err) = protocol::validate_outbound_url(&source_url, allow_private) {
+            send_download_fail(
+                Arc::clone(state.runtime),
+                job_id,
+                profile_name.to_string(),
+                server_lease_attempt,
+                "source_unavailable".to_string(),
+                Some(format!("ssrf_rejected: {err}")),
+                false,
+                false,
             )
             .await;
+            continue;
+        }
 
-            let mut guard = state.runtime.shared.write().await;
-            let broker_mode = SessionBrokerMode::from_env();
-            let local_proxy_info = guard.local_ports.get(profile_name).cloned();
-            let broker_session = if broker_mode != SessionBrokerMode::BrowserOnly
-                && matches!(mode.as_str(), "mv3_loopback" | "driver_direct")
-            {
-                let expected_gen = local_proxy_info
-                    .as_ref()
-                    .and_then(|p| p.generation.as_deref());
-                guard.session_store.get_valid(profile_name, expected_gen)
-            } else {
-                None
-            };
-            let job_cancel = CancellationToken::new();
-            let will_start_direct = broker_session.is_some() || !uses_mv3;
-            guard.active_downloads.insert(
+        let driver = state.runtime.resolve_driver(profile_name).await;
+        let uses_mv3 = driver.requires_mv3_extension();
+
+        let preferred_tier = task
+            .context_payload
+            .get("preferred_tier")
+            .and_then(Value::as_str)
+            .unwrap_or("mv3_loopback");
+        if uses_mv3
+            && matches!(preferred_tier, "chrome_downloads" | "downloads_api")
+            && !tier2_ready
+        {
+            send_download_fail(
+                Arc::clone(state.runtime),
+                job_id,
                 profile_name.to_string(),
-                ActiveDownloadJob {
-                    job_id: job_id.clone(),
-                    lease_attempt,
-                    server_lease_attempt,
-                    lease_token,
-                    source_url: source_url.clone(),
-                    referer_url: referer_url.clone(),
-                    expected_filename: expected_filename.clone(),
-                    allowed_redirect_hosts: allowed_redirect_hosts.clone(),
-                    max_bytes,
-                    operation_kind: operation_kind.clone(),
-                    allow_html,
-                    challenge_profile: challenge_profile.clone(),
-                    mode: mode.clone(),
-                    upload: upload_reg,
-                    relative_filename,
-                    lease_until_ms,
-                    last_heartbeat_ms: now_ms,
-                    uploading: will_start_direct,
-                    upload_cancel: job_cancel.clone(),
-                    bytes_sent: 0,
-                    observed_filename: None,
-                    observed_content_type: None,
-                },
-            );
-            drop(guard);
+                server_lease_attempt,
+                "source_unavailable".to_string(),
+                Some("tier2_download_dir_not_confirmed_restart_required".to_string()),
+                true,
+                false,
+            )
+            .await;
+            continue;
+        }
 
-            let cookie_domain = profile_cookie_domains
+        let max_bytes = task.max_bytes.max(1);
+        let s3_part_size_bytes = task
+            .s3_part_size_bytes
+            .unwrap_or(multipart_upload::PART_BYTES as u64);
+        let s3_max_bytes = max_bytes.min(
+            task.s3_max_bytes
+                .filter(|&v| v > 0)
+                .unwrap_or(multipart_upload::MAX_BYTES),
+        );
+        let operation_kind = task.operation_kind.clone();
+        let allow_html = task.allow_html;
+        let cp_key = task.challenge_profile_key.as_deref().or_else(|| {
+            profile_default_challenge
                 .get(profile_name)
-                .and_then(|v| v.first().cloned());
+                .and_then(|o| o.as_deref())
+        });
+        let challenge_profile = resolve_challenge_profile(challenge_profiles, cp_key);
+        let detector = Arc::new(
+            ChallengeDetector::from_profile(&challenge_profile)
+                .unwrap_or_else(|_| ChallengeDetector::default_neutral()),
+        );
 
-            if let Some(session) = broker_session {
-                let rt = Arc::clone(state.runtime);
-                let drv = Arc::clone(&driver);
-                let prof = profile_name.to_string();
-                let proxy_mode = local_proxy_info
-                    .as_ref()
-                    .map(|p| p.mode.clone())
-                    .unwrap_or_else(|| "direct".to_string());
-                let proxy_port = local_proxy_info
-                    .as_ref()
-                    .filter(|p| p.mode == "proxy" && p.port > 0)
-                    .map(|p| p.port);
-                let proxy_gen = local_proxy_info.and_then(|p| p.generation);
-                tokio::spawn(run_session_broker_download(
-                    rt,
-                    drv,
-                    job_id,
-                    prof,
+        let referer_url = task.referer_url.clone();
+        let expected_filename = task.expected_filename.clone();
+        let allowed_redirect_hosts: Vec<String> = task
+            .allowed_redirect_hosts
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let now_ms = now_unix_ms();
+        let lease_until_ms = task
+            .lease_until
+            .as_deref()
+            .and_then(parse_rfc3339_to_unix_ms)
+            .unwrap_or_else(|| now_ms + DEFAULT_DOWNLOAD_LEASE_SECS * 1000);
+        let ttl_ms = lease_until_ms.saturating_sub(now_ms).max(30_000);
+        let lease_attempt = state.runtime.next_lease_attempt();
+        let lease_token = generate_lease_token();
+
+        let (mode, upload_reg, relative_filename, transport_tier) = if !uses_mv3 {
+            ("driver_direct".to_string(), None, None, "browser_download")
+        } else if matches!(preferred_tier, "chrome_downloads" | "downloads_api") {
+            (
+                "downloads_api".to_string(),
+                None,
+                Some(format!("browsehub-jobs/{job_id}.bin")),
+                "chrome_downloads",
+            )
+        } else {
+            match state
+                .runtime
+                .ingest
+                .register_job_with_options(
+                    &job_id,
+                    profile_name,
                     lease_attempt,
-                    server_lease_attempt,
-                    operation_kind,
-                    source_url,
-                    referer_url,
-                    expected_filename,
-                    allowed_redirect_hosts,
                     max_bytes,
-                    lease_until_ms,
-                    proxy_mode,
-                    proxy_port,
-                    proxy_gen,
-                    session,
-                    broker_mode,
+                    Duration::from_millis(ttl_ms),
                     allow_html,
-                    challenge_profile,
-                    cookie_domain,
-                    job_cancel,
-                ));
-            } else if !uses_mv3 {
-                let rt = Arc::clone(state.runtime);
-                let drv = Arc::clone(&driver);
-                let prof = profile_name.to_string();
-                let proxy_mode = local_proxy_info
-                    .as_ref()
-                    .map(|p| p.mode.clone())
-                    .unwrap_or_else(|| "direct".to_string());
-                let proxy_port = local_proxy_info
-                    .as_ref()
-                    .filter(|p| p.mode == "proxy" && p.port > 0)
-                    .map(|p| p.port);
-                let proxy_gen = local_proxy_info.and_then(|p| p.generation);
-                tokio::spawn(run_driver_download(
-                    rt,
-                    drv,
-                    job_id,
-                    prof,
-                    lease_attempt,
-                    server_lease_attempt,
-                    operation_kind,
-                    source_url,
-                    referer_url,
-                    expected_filename,
-                    max_bytes,
-                    lease_until_ms,
-                    proxy_mode,
-                    proxy_port,
-                    proxy_gen,
-                    allow_html,
-                    cookie_domain,
-                    job_cancel,
-                ));
+                    Arc::clone(&detector),
+                )
+                .await
+            {
+                Ok(reg) => ("mv3_loopback".to_string(), Some(reg), None, "mv3_loopback"),
+                Err(err) => {
+                    eprintln!("[daemon] Failed registering ingest job {job_id}: {err}");
+                    continue;
+                }
             }
+        };
+
+        upsert_download_task_record(
+            state.db,
+            &job_id,
+            profile_name,
+            &source_url,
+            "leased",
+            None,
+            None,
+            None,
+            expected_filename.as_deref(),
+            None,
+            Some(transport_tier),
+        )
+        .await;
+
+        let mut guard = state.runtime.shared.write().await;
+        let broker_mode = SessionBrokerMode::from_env();
+        let local_proxy_info = guard.local_ports.get(profile_name).cloned();
+        let broker_session = if broker_mode != SessionBrokerMode::BrowserOnly
+            && matches!(mode.as_str(), "mv3_loopback" | "driver_direct")
+        {
+            let expected_gen = local_proxy_info
+                .as_ref()
+                .and_then(|p| p.generation.as_deref());
+            guard.session_store.get_valid(profile_name, expected_gen)
+        } else {
+            None
+        };
+        let job_cancel = CancellationToken::new();
+        let will_start_direct = broker_session.is_some() || !uses_mv3;
+        guard.active_downloads.insert(
+            profile_name.to_string(),
+            ActiveDownloadJob {
+                job_id: job_id.clone(),
+                lease_attempt,
+                server_lease_attempt,
+                lease_token,
+                source_url: source_url.clone(),
+                referer_url: referer_url.clone(),
+                expected_filename: expected_filename.clone(),
+                allowed_redirect_hosts: allowed_redirect_hosts.clone(),
+                max_bytes,
+                s3_part_size_bytes,
+                s3_max_bytes,
+                operation_kind: operation_kind.clone(),
+                allow_html,
+                challenge_profile: challenge_profile.clone(),
+                mode: mode.clone(),
+                upload: upload_reg,
+                relative_filename,
+                lease_until_ms,
+                last_heartbeat_ms: now_ms,
+                uploading: will_start_direct,
+                upload_cancel: job_cancel.clone(),
+                bytes_sent: 0,
+                observed_filename: None,
+                observed_content_type: None,
+            },
+        );
+        drop(guard);
+
+        let cookie_domain = profile_cookie_domains
+            .get(profile_name)
+            .and_then(|v| v.first().cloned());
+
+        if let Some(session) = broker_session {
+            let rt = Arc::clone(state.runtime);
+            let drv = Arc::clone(&driver);
+            let prof = profile_name.to_string();
+            let proxy_mode = local_proxy_info
+                .as_ref()
+                .map(|p| p.mode.clone())
+                .unwrap_or_else(|| "direct".to_string());
+            let proxy_port = local_proxy_info
+                .as_ref()
+                .filter(|p| p.mode == "proxy" && p.port > 0)
+                .map(|p| p.port);
+            let proxy_gen = local_proxy_info.and_then(|p| p.generation);
+            tokio::spawn(run_session_broker_download(
+                rt,
+                drv,
+                job_id,
+                prof,
+                lease_attempt,
+                server_lease_attempt,
+                operation_kind,
+                source_url,
+                referer_url,
+                expected_filename,
+                allowed_redirect_hosts,
+                max_bytes,
+                s3_part_size_bytes,
+                s3_max_bytes,
+                lease_until_ms,
+                proxy_mode,
+                proxy_port,
+                proxy_gen,
+                session,
+                broker_mode,
+                allow_html,
+                challenge_profile,
+                cookie_domain,
+                job_cancel,
+            ));
+        } else if !uses_mv3 {
+            let rt = Arc::clone(state.runtime);
+            let drv = Arc::clone(&driver);
+            let prof = profile_name.to_string();
+            let proxy_mode = local_proxy_info
+                .as_ref()
+                .map(|p| p.mode.clone())
+                .unwrap_or_else(|| "direct".to_string());
+            let proxy_port = local_proxy_info
+                .as_ref()
+                .filter(|p| p.mode == "proxy" && p.port > 0)
+                .map(|p| p.port);
+            let proxy_gen = local_proxy_info.and_then(|p| p.generation);
+            tokio::spawn(run_driver_download(
+                rt,
+                drv,
+                job_id,
+                prof,
+                lease_attempt,
+                server_lease_attempt,
+                operation_kind,
+                source_url,
+                referer_url,
+                expected_filename,
+                max_bytes,
+                s3_part_size_bytes,
+                s3_max_bytes,
+                lease_until_ms,
+                proxy_mode,
+                proxy_port,
+                proxy_gen,
+                allow_html,
+                cookie_domain,
+                job_cancel,
+            ));
         }
     }
 
@@ -3293,6 +3354,8 @@ async fn run_session_broker_download(
     expected_filename: Option<String>,
     allowed_redirect_hosts: Vec<String>,
     max_bytes: u64,
+    s3_part_size_bytes: u64,
+    s3_max_bytes: u64,
     lease_until_ms: u64,
     proxy_mode: String,
     local_proxy_port: Option<u16>,
@@ -3360,6 +3423,8 @@ async fn run_session_broker_download(
                 lease_attempt,
                 server_lease_attempt,
                 committed,
+                s3_part_size_bytes,
+                s3_max_bytes,
                 transfer_mode,
                 final_name,
                 content_type,
@@ -3470,6 +3535,8 @@ async fn run_session_broker_download(
             referer_url,
             expected_filename,
             max_bytes,
+            s3_part_size_bytes,
+            s3_max_bytes,
             lease_until_ms,
             proxy_mode,
             local_proxy_port,

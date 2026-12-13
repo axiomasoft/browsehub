@@ -31,7 +31,7 @@ final readonly class TaskQueueService
 
     public function enqueue(EnqueueTaskRequest $request): EnqueueResult
     {
-        $this->validateRequest($request);
+        $normalizedContext = $this->validateRequest($request);
 
         if ($this->db->transactionLevel() === 0) {
             throw new LogicException('TaskQueueService::enqueue() must run inside the caller database transaction.');
@@ -44,9 +44,15 @@ final readonly class TaskQueueService
         $id = $request->taskId ?? (string) Str::uuid();
         $encodedAllowedHosts = $request->allowedRedirectHosts === []
             ? null
-            : json_encode(array_values(array_unique(array_map('strtolower', $request->allowedRedirectHosts))), JSON_THROW_ON_ERROR);
+            : json_encode(
+                array_values(array_unique(array_map(
+                    static fn (string $host): string => strtolower(trim($host)),
+                    $request->allowedRedirectHosts,
+                ))),
+                JSON_THROW_ON_ERROR,
+            );
         $encodedContext = json_encode(
-            $request->contextPayload,
+            $normalizedContext,
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
         );
         if (strlen($encodedContext) > 65536) {
@@ -191,7 +197,8 @@ final readonly class TaskQueueService
         }
     }
 
-    private function validateRequest(EnqueueTaskRequest $request): void
+    /** @return array<string, mixed> */
+    private function validateRequest(EnqueueTaskRequest $request): array
     {
         if (trim($request->consumerKey) === '' || strlen($request->consumerKey) > 64) {
             throw new InvalidArgumentException('consumer_key must be 1..64 characters.');
@@ -223,6 +230,37 @@ final readonly class TaskQueueService
                 throw new InvalidArgumentException("allowed_redirect_hosts must contain exact lowercase hostnames (got '{$host}').");
             }
         }
+
+        $contextPayload = $request->contextPayload;
+
+        if (array_key_exists('max_attempts', $contextPayload)) {
+            $maxAttempts = $contextPayload['max_attempts'];
+            if (is_string($maxAttempts) && preg_match('/^[0-9]{1,2}$/', $maxAttempts) === 1) {
+                $maxAttempts = (int) $maxAttempts;
+            }
+            if (! is_int($maxAttempts) || $maxAttempts < 1 || $maxAttempts > 10) {
+                throw new InvalidArgumentException('context_payload.max_attempts must be an integer between 1 and 10.');
+            }
+            $contextPayload['max_attempts'] = $maxAttempts;
+        }
+
+        if (array_key_exists('allow_direct', $contextPayload)) {
+            $raw = $contextPayload['allow_direct'];
+            $normalized = match (true) {
+                is_bool($raw) => $raw,
+                $raw === 1, $raw === '1' => true,
+                $raw === 0, $raw === '0' => false,
+                is_string($raw) && strtolower(trim($raw)) === 'true' => true,
+                is_string($raw) && strtolower(trim($raw)) === 'false' => false,
+                default => null,
+            };
+            if ($normalized === null) {
+                throw new InvalidArgumentException('context_payload.allow_direct must be a boolean.');
+            }
+            $contextPayload['allow_direct'] = $normalized;
+        }
+
+        return $contextPayload;
     }
 
     private function isPrivateOrLoopbackIp(string $ip): bool
