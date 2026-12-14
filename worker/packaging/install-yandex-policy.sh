@@ -65,8 +65,8 @@ publish_local_crx() (
     tmp_crx=$(mktemp "$ext_dir/.${POLICY_NAME}-crx.XXXXXX")
     tmp_descriptor=""
     cleanup() {
-        [[ -n "${tmp_crx}" ]] && rm -f -- "$tmp_crx"
-        [[ -n "${tmp_descriptor}" ]] && rm -f -- "$tmp_descriptor"
+        if [[ -n "${tmp_crx}" ]]; then rm -f -- "$tmp_crx"; fi
+        if [[ -n "${tmp_descriptor}" ]]; then rm -f -- "$tmp_descriptor"; fi
     }
     trap cleanup EXIT
     cp -- "$CRX_PATH" "$tmp_crx"
