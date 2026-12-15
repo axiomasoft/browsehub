@@ -67,15 +67,13 @@ it('handles nested reentrant CatalogAuthRunner calls and resets depth when an ex
         };
     });
 
-    $result = $runner->runWithCatalogReadAccess(function () use ($runner): string {
-        return $runner->runWithCatalogReadAccess(static fn (): string => 'nested-ok');
-    });
+    $result = $runner->runWithCatalogReadAccess(fn (): string => $runner->runWithCatalogReadAccess(static fn (): string => 'nested-ok'));
 
     expect($result)->toBe('nested-ok')
         ->and($opens)->toBe(1)
         ->and($closes)->toBe(1);
 
-    expect(fn () => $runner->runWithCatalogReadAccess(static function () use ($runner): never {
+    expect(fn (): mixed => $runner->runWithCatalogReadAccess(static function () use ($runner): never {
         $runner->runWithCatalogReadAccess(static function (): never {
             throw new RuntimeException('boom');
         });
@@ -89,9 +87,14 @@ it('handles nested reentrant CatalogAuthRunner calls and resets depth when an ex
         ->and($opens)->toBe(3)
         ->and($closes)->toBe(3);
 
-    $shouldFailOpen = true;
-    $flakyRunner = new ReentrantCatalogAuthRunner(function () use (&$shouldFailOpen, &$opens, &$closes): Closure {
-        if ($shouldFailOpen) {
+    // Mutable object state instead of a by-reference flag: static analysis (and Rector's dead-code
+    // rules) narrow a captured reference to its last assigned value and would fold the branch away.
+    $openGate = new class
+    {
+        public bool $failOpen = true;
+    };
+    $flakyRunner = new ReentrantCatalogAuthRunner(function () use ($openGate, &$opens, &$closes): Closure {
+        if ($openGate->failOpen) {
             throw new LogicException('Conflicting maintenance context');
         }
         $opens++;
@@ -101,10 +104,10 @@ it('handles nested reentrant CatalogAuthRunner calls and resets depth when an ex
         };
     });
 
-    expect(fn () => $flakyRunner->runWithCatalogReadAccess(static fn (): string => 'unreachable'))
+    expect(fn (): mixed => $flakyRunner->runWithCatalogReadAccess(static fn (): string => 'unreachable'))
         ->toThrow(LogicException::class, 'Conflicting maintenance context');
 
-    $shouldFailOpen = false;
+    $openGate->failOpen = false;
     expect($flakyRunner->runWithCatalogReadAccess(static fn (): string => 'reopened'))->toBe('reopened')
         ->and($opens)->toBe(4)
         ->and($closes)->toBe(4);

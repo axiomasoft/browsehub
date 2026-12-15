@@ -21,6 +21,7 @@ use Proxyma\Domain\Catalog\Endpoint;
 use Proxyma\Domain\Catalog\ProxyProtocol;
 use Proxyma\Domain\Catalog\Route;
 use Proxyma\Domain\Catalog\RouteKind;
+use Proxyma\Domain\Catalog\RouteProfile;
 use Proxyma\Domain\Execution\Uuid;
 use Proxyma\Domain\Health\CircuitState;
 use Proxyma\Domain\Health\HealthSnapshot;
@@ -78,7 +79,7 @@ final readonly class ProxymaRouteAdapter implements ProxyProvider, RouteCatalogU
         return $this->auth->runWithCatalogReadAccess(function () use ($routeUuid): array {
             $profiles = $this->catalog->profilesForRoute($this->tenant, $routeUuid);
             $keys = array_values(array_unique(array_map(
-                static fn ($profile): string => $profile->profileKey,
+                static fn (RouteProfile $profile): string => $profile->profileKey,
                 $profiles,
             )));
             sort($keys, SORT_STRING);

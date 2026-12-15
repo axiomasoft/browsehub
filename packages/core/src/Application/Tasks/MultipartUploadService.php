@@ -16,9 +16,11 @@ use BrowseHub\Infrastructure\Challenges\ChallengeProfileValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
 use DomainException;
+use finfo;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Packman\Attributes\Api;
+use Throwable;
 
 /**
  * Orchestrates 2-phase S3 multipart staging (`start` / `complete`) under fencing (I2) and prefix validation.
@@ -117,7 +119,7 @@ final readonly class MultipartUploadService
             try {
                 $this->storage->abort($existing['key'], $existing['upload_id']);
                 $this->storage->deleteStaging($existing['key']);
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 // Best effort cleanup of superseded staging session.
             }
         }
@@ -137,7 +139,7 @@ final readonly class MultipartUploadService
         if (! $this->tasks->saveMultipartSession($taskId, $workstationId, $profileName, $leaseAttempt, $session)) {
             try {
                 $this->storage->abort($stagingKey, $uploadId);
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 // Best effort abort on lease race.
             }
 
@@ -326,7 +328,7 @@ final readonly class MultipartUploadService
             try {
                 $this->storage->abort($key, $uploadId);
                 $this->storage->deleteStaging($key);
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 // Best-effort cleanup.
             }
         }
@@ -336,7 +338,7 @@ final readonly class MultipartUploadService
     {
         try {
             $this->storage->deleteStaging($completed->key);
-        } catch (\Throwable) {
+        } catch (Throwable) {
             // S3 lifecycle handles residual staging keys.
         }
     }
@@ -346,7 +348,7 @@ final readonly class MultipartUploadService
         if ($this->artifactStorage !== null) {
             try {
                 $this->artifactStorage->cleanupStaged($staged);
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 // Best-effort cleanup of promoted artifact and host quota reservation.
             }
         }
@@ -354,7 +356,7 @@ final readonly class MultipartUploadService
         if (! ($this->artifactStorage instanceof MultipartArtifactStorage)) {
             try {
                 $this->storage->deleteStaging($staged->stagingKey);
-            } catch (\Throwable) {
+            } catch (Throwable) {
                 // Best-effort cleanup when commit fails or lease was superseded.
             }
         }
@@ -379,8 +381,8 @@ final readonly class MultipartUploadService
     private function detectMime(string $prefix, ?string $fallback): string
     {
         $detected = null;
-        if (class_exists(\finfo::class)) {
-            $finfo = new \finfo(FILEINFO_MIME_TYPE);
+        if (class_exists(finfo::class)) {
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
             $bufferMime = $finfo->buffer($prefix);
             if (is_string($bufferMime) && $bufferMime !== '') {
                 $detected = $bufferMime;

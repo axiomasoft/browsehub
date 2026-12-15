@@ -27,6 +27,24 @@ use SensitiveParameter;
 /**
  * Control-plane owner of workstation authentication, profile-to-route bindings,
  * monotonic `b:r:e:c` generation tuples, and `/config` / `/ack` synchronization.
+ *
+ * @phpstan-type ProfileConfigEntry array{
+ *     profile_name: string,
+ *     namespace: string,
+ *     driver_kind: string,
+ *     desired_running: bool,
+ *     auto_managed: bool,
+ *     mode: 'proxy'|'direct'|'blocked',
+ *     route_ref: ?string,
+ *     route_key: ?string,
+ *     desired_generation: string,
+ *     binding_revision: int,
+ *     force_revoke: bool,
+ *     block_reason: ?string,
+ *     cookie_sync_domains: list<string>,
+ *     default_challenge_profile: ?string,
+ *     proxy: array<string, mixed>|null
+ * }
  */
 #[Api(since: '1.0')]
 final readonly class WorkstationSyncService
@@ -327,7 +345,7 @@ final readonly class WorkstationSyncService
         $routeDescriptor = null;
 
         if ($requestedPoolKey !== null && $requestedPoolKey !== '') {
-            if ($wsPoolKey !== null && $wsPoolKey !== '' && $wsPoolKey !== $requestedPoolKey) {
+            if (! in_array($wsPoolKey, [null, '', $requestedPoolKey], true)) {
                 return ['eligible' => false, 'reason' => 'wrong_route_pool', 'pool_keys' => [], 'namespace' => $binding->namespace, 'direct_only' => false];
             }
             if ($routeRef !== null) {
@@ -441,9 +459,8 @@ final readonly class WorkstationSyncService
         }
 
         $profiles = [];
-        $bindingsTable = $this->workstations->table('profile_bindings');
         foreach ($bindings as $binding) {
-            $entry = $this->syncProfileConfigEntry($binding, $bindingsTable, $poolMemberRefs, $routeDescriptors);
+            $entry = $this->syncProfileConfigEntry($binding, $poolMemberRefs, $routeDescriptors);
             if ($entry !== null) {
                 $profiles[] = $entry;
             }
@@ -490,7 +507,6 @@ final readonly class WorkstationSyncService
                 static fn (?string $r): bool => $r !== null && $r !== '',
             )));
             $routeDescriptors = $routeRefs !== [] ? $this->proxyProvider->describeRoutes($routeRefs) : [];
-            $bindingsTable = $this->workstations->table('profile_bindings');
 
             foreach ($bindings as $binding) {
                 $routeRef = $binding->route_ref;
@@ -509,18 +525,7 @@ final readonly class WorkstationSyncService
                 );
 
                 if ($binding->desired_generation !== $descriptor['generation']) {
-                    $cas = $this->db->table($bindingsTable)
-                        ->where('id', $binding->id)
-                        ->where('binding_revision', $binding->binding_revision);
-                    if ($binding->desired_generation === null) {
-                        $cas->whereNull('desired_generation');
-                    } else {
-                        $cas->where('desired_generation', $binding->desired_generation);
-                    }
-                    $cas->update([
-                        'desired_generation' => $descriptor['generation'],
-                        'updated_at' => $this->nowExpr(),
-                    ]);
+                    $this->compareAndSetDesiredGeneration($binding, $descriptor['generation']);
                 }
             }
 
@@ -1236,11 +1241,10 @@ final readonly class WorkstationSyncService
      *
      * @param  list<string>|null  $poolMemberRefs
      * @param  array<string, RouteDescriptor>  $routeDescriptors
-     * @return array<string, mixed>|null
+     * @return ProfileConfigEntry|null
      */
     private function syncProfileConfigEntry(
         ProfileBinding $binding,
-        string $bindingsTable,
         ?array $poolMemberRefs,
         array $routeDescriptors,
     ): ?array {
@@ -1266,19 +1270,7 @@ final readonly class WorkstationSyncService
                 return $entry;
             }
 
-            $cas = $this->db->table($bindingsTable)
-                ->where('id', $current->id)
-                ->where('binding_revision', $current->binding_revision);
-            if ($current->desired_generation === null) {
-                $cas->whereNull('desired_generation');
-            } else {
-                $cas->where('desired_generation', $current->desired_generation);
-            }
-
-            $updated = $cas->update([
-                'desired_generation' => $entry['desired_generation'],
-                'updated_at' => $this->nowExpr(),
-            ]);
+            $updated = $this->compareAndSetDesiredGeneration($current, $entry['desired_generation']);
 
             if ($updated === 1) {
                 return $entry;
@@ -1300,7 +1292,7 @@ final readonly class WorkstationSyncService
         );
     }
 
-    /** @return array<string, mixed> */
+    /** @return ProfileConfigEntry */
     private function buildProfileConfigEntry(
         ProfileBinding $binding,
         ?RouteDescriptor $routeDescriptor,
@@ -1381,6 +1373,8 @@ final readonly class WorkstationSyncService
             return $base;
         }
 
+        // A distinct generation, like the secret_* cases: with the plain tuple the worker would keep
+        // its acked "blocked" state for that generation and never re-apply once the block clears.
         $blockReason = $upstream->blockReason ?? 'route_blocked';
         $blockSuffix = match ($blockReason) {
             'route_disabled', 'route_retired', 'disabled' => 'disabled',
@@ -1398,6 +1392,28 @@ final readonly class WorkstationSyncService
         $base['force_revoke'] = true;
 
         return $base;
+    }
+
+    /**
+     * Compare-and-set on the revision and generation that were read: a concurrent bindProfile(),
+     * setProfileDriverKind() or recomputeGenerationsForRouteRefs() may have committed a newer
+     * value meanwhile, and this stale computation must not overwrite (regress) it.
+     */
+    private function compareAndSetDesiredGeneration(ProfileBinding $binding, string $generation): int
+    {
+        $cas = $this->db->table($this->workstations->table('profile_bindings'))
+            ->where('id', $binding->id)
+            ->where('binding_revision', $binding->binding_revision);
+        if ($binding->desired_generation === null) {
+            $cas->whereNull('desired_generation');
+        } else {
+            $cas->where('desired_generation', $binding->desired_generation);
+        }
+
+        return $cas->update([
+            'desired_generation' => $generation,
+            'updated_at' => $this->nowExpr(),
+        ]);
     }
 
     private function assertValidProfileName(string $profileName): void

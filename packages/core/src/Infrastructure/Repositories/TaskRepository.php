@@ -130,9 +130,10 @@ final readonly class TaskRepository
                     ->where('t.status', TaskStatus::Pending->value)
                     ->whereIn('t.route_pool_key', $poolKeys)
                     ->whereIn('t.operation_kind', $allowedOperations)
+                    // Same bounds as effectiveMaxAttempts(); TaskQueueService validates the hint.
                     ->whereRaw(
-                        "t.attempts < CASE WHEN t.context_payload->>'max_attempts' ~ '^[0-9]{1,2}$' THEN LEAST(10, GREATEST(1, (t.context_payload->>'max_attempts')::int)) ELSE ? END",
-                        [$defaultMaxAttempts],
+                        "t.attempts < CASE WHEN t.context_payload->>'max_attempts' ~ '^[0-9]{1,2}$' THEN LEAST(?, GREATEST(1, (t.context_payload->>'max_attempts')::int)) ELSE ? END",
+                        [TasksOptions::MAX_ATTEMPTS_CEILING, $defaultMaxAttempts],
                     );
 
                 if ($excludedIds !== []) {
@@ -333,17 +334,15 @@ final readonly class TaskRepository
                 return ['outcome' => 'lease_superseded'];
             }
 
-            $stored = $this->storage !== null
-                ? $this->storage->commitLocked($lockedTask, $staged)
-                : new StoredArtifact(
-                    artifactRef: $staged->stagingKey,
-                    filename: $staged->filename,
-                    mime: $staged->mime,
-                    sizeBytes: $staged->sizeBytes,
-                    sha256: $staged->sha256,
-                    detectedExtension: $staged->detectedExtension,
-                    metadata: $staged->metadata,
-                );
+            $stored = $this->storage?->commitLocked($lockedTask, $staged) ?? new StoredArtifact(
+                artifactRef: $staged->stagingKey,
+                filename: $staged->filename,
+                mime: $staged->mime,
+                sizeBytes: $staged->sizeBytes,
+                sha256: $staged->sha256,
+                detectedExtension: $staged->detectedExtension,
+                metadata: $staged->metadata,
+            );
 
             $updated = $this->db->update(
                 "UPDATE {$tasksTable}
@@ -459,9 +458,7 @@ final readonly class TaskRepository
             }
 
             $attempts = $lockedTask->attempts;
-            $maxAttempts = max(1, min(10, is_int($lockedTask->context_payload['max_attempts'] ?? null)
-                ? $lockedTask->context_payload['max_attempts']
-                : $this->tasksOptions->maxAttempts));
+            $maxAttempts = $this->effectiveMaxAttempts($lockedTask);
 
             $canRetry = $retryable && ! in_array($errorCode, self::PERMANENT_ERROR_CODES, true);
             $nextStatus = ($canRetry && $attempts < $maxAttempts)
@@ -764,9 +761,7 @@ final readonly class TaskRepository
                 }
 
                 $lockedTask = $this->hydrateTask($lockedRow);
-                $maxAttempts = max(1, min(10, is_int($lockedTask->context_payload['max_attempts'] ?? null)
-                    ? $lockedTask->context_payload['max_attempts']
-                    : $this->tasksOptions->maxAttempts));
+                $maxAttempts = $this->effectiveMaxAttempts($lockedTask);
 
                 if ($lockedTask->attempts < $maxAttempts) {
                     $updated = $this->db->update(
@@ -919,6 +914,13 @@ final readonly class TaskRepository
 
         $this->db->statement("SET LOCAL lock_timeout = '{$this->locksOptions->lockTimeout}'");
         $this->db->statement("SET LOCAL statement_timeout = '{$this->locksOptions->statementTimeout}'");
+    }
+
+    private function effectiveMaxAttempts(Task $task): int
+    {
+        $hint = $task->context_payload['max_attempts'] ?? null;
+
+        return max(1, min(TasksOptions::MAX_ATTEMPTS_CEILING, is_int($hint) ? $hint : $this->tasksOptions->maxAttempts));
     }
 
     /** Only the event carries the completed lease identity. The persisted and returned rows stay unassigned. */

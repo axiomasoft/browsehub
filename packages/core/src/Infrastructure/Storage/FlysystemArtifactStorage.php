@@ -12,6 +12,7 @@ use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Domain\Dto\StoredArtifact;
 use BrowseHub\Infrastructure\Challenges\ChallengeProfileValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
+use finfo;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
 use InvalidArgumentException;
 use Override;
@@ -168,8 +169,8 @@ final readonly class FlysystemArtifactStorage implements ArtifactStorage
 
     private function detectMime(string $prefix, ?string $fallback): string
     {
-        if (class_exists(\finfo::class)) {
-            $finfo = new \finfo(FILEINFO_MIME_TYPE);
+        if (class_exists(finfo::class)) {
+            $finfo = new finfo(FILEINFO_MIME_TYPE);
             $detected = $finfo->buffer($prefix);
             if (is_string($detected) && $detected !== '') {
                 return $detected;

@@ -36,11 +36,9 @@ final readonly class DefaultHtmlGuardValidator implements PayloadValidator
         return $this->classify(
             prefix: $prefix,
             profile: $profile,
-            status: null,
             headers: [],
             contentType: $detectedMime,
             allowHtml: $allowHtml,
-            cookies: null,
         );
     }
 
@@ -211,13 +209,7 @@ final readonly class DefaultHtmlGuardValidator implements PayloadValidator
         $needleName = strtolower(trim($name));
         $needleVal = mb_strtolower($value, 'UTF-8');
 
-        foreach ($headers as $k => $v) {
-            if (strtolower($k) === $needleName && str_contains(mb_strtolower($v, 'UTF-8'), $needleVal)) {
-                return true;
-            }
-        }
-
-        return false;
+        return array_any($headers, fn (string $v, $k): bool => strtolower($k) === $needleName && str_contains(mb_strtolower($v, 'UTF-8'), $needleVal));
     }
 
     private function extractTitleTruncated(string $original, string $lower): ?string

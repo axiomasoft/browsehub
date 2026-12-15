@@ -2257,6 +2257,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blocked_generation_suffixes_match_the_control_plane() {
+        // Suffixes WorkstationSyncService::isBlockedGeneration() emits; a missing one here would
+        // let a blocked profile be treated as applied for the same tuple.
+        for suffix in [
+            "disabled",
+            "removed_from_profile",
+            "endpoint_retired",
+            "unbound",
+            "route_missing",
+            "direct_forbidden",
+            "unsupported_protocol",
+            "unhealthy",
+            "secret_unavailable",
+            "secret_missing",
+            "route_blocked",
+        ] {
+            assert!(
+                is_blocked_generation(&format!("b3:r2:e1:c4:{suffix}")),
+                "{suffix} must be a blocked generation"
+            );
+        }
+        assert!(!is_blocked_generation("b3:r2:e1:c4"));
+        assert!(!is_blocked_generation("b3:r2:direct"));
+        assert!(!is_blocked_generation("b3:direct"));
+    }
+
+    #[test]
     fn reconciles_tier2_download_preferences_without_clobbering_unrelated_or_safebrowsing_keys() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("worker.sqlite");

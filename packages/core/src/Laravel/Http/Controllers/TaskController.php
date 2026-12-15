@@ -584,7 +584,7 @@ final readonly class TaskController
     {
         $cleaned = preg_replace('/[\x00-\x1F\x7F]+/', '', trim($raw)) ?? '';
         $candidate = basename(str_replace('\\', '/', $cleaned));
-        if ($candidate === '' || $candidate === '.' || $candidate === '..' || strlen($candidate) > 255 || ! mb_check_encoding($candidate, 'UTF-8')) {
+        if (in_array($candidate, ['', '.', '..'], true) || strlen($candidate) > 255 || ! mb_check_encoding($candidate, 'UTF-8')) {
             return null;
         }
 

@@ -2380,7 +2380,14 @@
                 }
             },
             "properties": {},
-            "constants": [],
+            "constants": [
+                {
+                    "name": "MAX_ATTEMPTS_CEILING",
+                    "type": "int",
+                    "visibility": "public",
+                    "final": false
+                }
+            ],
             "enum_backing": null,
             "enum_cases": []
         },

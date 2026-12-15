@@ -13,6 +13,7 @@ use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Core\Tests\CoreTestCase;
 use BrowseHub\Database\BrowseHubSchemaSets;
 use BrowseHub\Diagnostics\BrowseHubDoctorCheck;
+use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Infrastructure\Challenges\ConfigChallengeProfileProvider;
 use BrowseHub\Infrastructure\Challenges\DefaultHtmlGuardValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
@@ -24,6 +25,7 @@ use BrowseHub\Plugins\BrowseHubCorePlugin;
 use Illuminate\Filesystem\FilesystemManager;
 use Packman\Context\Data\ScopeRef;
 use Packman\Doctor\Data\DoctorContext;
+use Packman\Doctor\Data\DoctorFinding;
 use Packman\Doctor\Enums\Severity;
 use Packman\Panels\Data\Panel\PanelContext;
 use Packman\Panels\Data\Panel\PanelReference;
@@ -144,7 +146,7 @@ it('stages, commits, and cleans up artifacts via 2-phase FlysystemArtifactStorag
     fwrite($badStream, $payload);
     rewind($badStream);
 
-    expect(fn () => $storage->stageStream($task, $badStream, strlen($payload), str_repeat('0', 64), 'doc.pdf', 'application/pdf'))
+    expect(fn (): StagedArtifact => $storage->stageStream($task, $badStream, strlen($payload), str_repeat('0', 64), 'doc.pdf', 'application/pdf'))
         ->toThrow(InvalidArgumentException::class, 'sha256_mismatch');
     fclose($badStream);
 
@@ -155,7 +157,7 @@ it('stages, commits, and cleans up artifacts via 2-phase FlysystemArtifactStorag
     fwrite($htmlStream, $html);
     rewind($htmlStream);
 
-    expect(fn () => $storage->stageStream($task, $htmlStream, strlen($html), hash('sha256', $html), 'doc.pdf', 'text/html'))
+    expect(fn (): StagedArtifact => $storage->stageStream($task, $htmlStream, strlen($html), hash('sha256', $html), 'doc.pdf', 'text/html'))
         ->toThrow(InvalidArgumentException::class, 'challenge_or_html_payload');
     fclose($htmlStream);
 });
@@ -196,19 +198,18 @@ it('reports non-fatal doctor findings for missing provider bridge, mismatched pa
 
     $check = new BrowseHubDoctorCheck(
         config: app('config'),
-        database: null,
         options: $options,
         externalProxyProviderBound: false,
     );
 
     $findings = $check->run(new DoctorContext);
-    $codes = array_map(static fn ($f): string => $f->code, $findings);
+    $codes = array_map(static fn (DoctorFinding $f): string => $f->code, $findings);
 
     expect($codes)->toContain('browsehub.same_connection')
         ->and($codes)->toContain('browsehub.centrifugo_partitions_match')
         ->and($codes)->toContain('browsehub.proxy_provider_bound');
 
-    $partitionFinding = array_values(array_filter($findings, static fn ($f): bool => $f->code === 'browsehub.centrifugo_partitions_match'))[0];
+    $partitionFinding = array_values(array_filter($findings, static fn (DoctorFinding $f): bool => $f->code === 'browsehub.centrifugo_partitions_match'))[0];
     expect($partitionFinding->severity)->toBe(Severity::Error);
 });
 
@@ -223,7 +224,7 @@ it('compares b:r:e:c generation tuples numerically and detects blocked generatio
 });
 
 it('fails closed in BrowseHubPanelProvider when Authorizer is unbound', function (): void {
-    $provider = new BrowseHubPanelProvider(authorizer: null, tenants: null);
+    $provider = new BrowseHubPanelProvider;
     $access = $provider->access(
         new PanelContext(tenant: new ScopeRef('tenant-1'), actorKind: 'user', actorId: '42'),
         new PanelReference(providerKey: 'browsehub', panelId: 'admin', parent: null),

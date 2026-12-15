@@ -400,12 +400,18 @@ fn acquire_sync_lock(lock_path: &Path) -> Result<File> {
     }
     #[cfg(windows)]
     {
-        os::restrict_file(lock_path)?;
-        if !file.try_lock()? {
-            bail!(
+        // set_permissions() ignores the mode on Windows and restricts the file to its owner.
+        os::set_permissions(lock_path, 0o600)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
                 "another browsehub-worker daemon already holds {}",
                 lock_path.display()
-            );
+            ),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("lock sync file {}", lock_path.display()));
+            }
         }
     }
     Ok(file)

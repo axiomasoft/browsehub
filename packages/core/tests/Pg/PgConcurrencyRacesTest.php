@@ -5,7 +5,6 @@ declare(strict_types=1);
 use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Application\Tasks\TaskQueueService;
-use BrowseHub\Application\Tasks\UploadLockGuard;
 use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
 use BrowseHub\Contracts\Tasks\TaskLeaseGate;
@@ -32,15 +31,15 @@ uses(PgTestCase::class)->group('pg');
 function runPgRaceWorker(PgTestCase $test, array $payload): Process
 {
     $fullPayload = $payload + [
-        'dsn' => (new ReflectionProperty($test, 'pgsqlDsn'))->getValue($test),
-        'user' => (new ReflectionProperty($test, 'pgsqlUser'))->getValue($test),
-        'password' => (new ReflectionProperty($test, 'pgsqlPassword'))->getValue($test),
-        'schema' => (new ReflectionProperty($test, 'fixtureSchema'))->getValue($test),
+        'dsn' => new ReflectionProperty($test, 'pgsqlDsn')->getValue($test),
+        'user' => new ReflectionProperty($test, 'pgsqlUser')->getValue($test),
+        'password' => new ReflectionProperty($test, 'pgsqlPassword')->getValue($test),
+        'schema' => new ReflectionProperty($test, 'fixtureSchema')->getValue($test),
     ];
 
     $process = new Process([
         PHP_BINARY,
-        dirname(__DIR__).'/Support/PgRaceWorker.php',
+        __DIR__.'/../Support/PgRaceWorker.php',
         json_encode($fullPayload, JSON_THROW_ON_ERROR),
     ]);
     $process->setTimeout(15);

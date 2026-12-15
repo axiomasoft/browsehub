@@ -1,0 +1,189 @@
+name: Deep checks
+
+# Slow or noisy checks that never run on a push (owner rule: deep checks on demand only):
+#   flaky    - repeat the PostgreSQL suites (lease fencing, advisory locks, generation CAS,
+#              concurrent claims) and the Rust tests N times and report every failing run;
+#   mutation - Pest mutation testing of the task, lease and profile-sync code.
+# Start it from the Actions tab or with `gh workflow run deep-checks.yml`; ci.yml calls it for a
+# branch whose copy is not on main yet.
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: 'Which deep checks: all, flaky, mutation'
+        type: choice
+        options: [all, flaky, mutation]
+        default: all
+      flaky-runs:
+        description: 'Repeats of the race-sensitive suites (1-50)'
+        type: number
+        default: 5
+  workflow_call:
+    inputs:
+      check:
+        type: string
+        default: all
+      flaky-runs:
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deep-checks-${{ github.ref }}-${{ inputs.check }}
+  cancel-in-progress: true
+
+env:
+  PACKMAN_REF: 3acb1e0d95488d493919d2d20ea7d73b07c1dfc6
+  PROXYMA_REF: 68e3c896b906815b63b72ee7068133ee5a10c29c
+  COMPOSER_CACHE_DIR: /tmp/composer-cache
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  php-flaky:
+    name: Flaky report / PHP PostgreSQL suites
+    if: inputs.check == 'all' || inputs.check == 'flaky'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_USER: browsehub_test
+          POSTGRES_PASSWORD: browsehub-test-only
+          POSTGRES_DB: browsehub_test
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U browsehub_test -d browsehub_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      PGSQL_HOST: 127.0.0.1
+      PGSQL_PORT: "5432"
+      PGSQL_DATABASE: browsehub_test
+      PGSQL_USERNAME: browsehub_test
+      PGSQL_PASSWORD: browsehub-test-only
+      RUNS: ${{ inputs.flaky-runs }}
+    steps:
+      - name: Checkout BrowseHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: browsehub
+          persist-credentials: false
+
+      - name: Prepare PHP
+        uses: ./browsehub/.github/actions/prepare-php
+
+      - name: Repeat the PostgreSQL suites
+        working-directory: browsehub
+        run: |
+          set -uo pipefail
+          if ! [[ "$RUNS" =~ ^[0-9]+$ ]] || (( RUNS < 1 || RUNS > 50 )); then
+            echo "flaky-runs must be 1-50" >&2
+            exit 2
+          fi
+          mkdir -p build/junit
+          failed=0
+          for run in $(seq 1 "$RUNS"); do
+            if ! vendor/bin/pest --group=pg --log-junit "build/junit/pg-run-$run.xml"; then
+              failed=$((failed + 1))
+              echo "::error::PostgreSQL suites failed on run $run of $RUNS"
+            fi
+          done
+          echo "### PHP PostgreSQL suites: $failed of $RUNS runs failed" >> "$GITHUB_STEP_SUMMARY"
+          exit $(( failed > 0 ))
+
+      - name: Upload JUnit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deep-php-flaky
+          if-no-files-found: ignore
+          retention-days: 14
+          path: browsehub/build/junit/
+
+  rust-flaky:
+    name: Flaky report / Rust tests
+    if: inputs.check == 'all' || inputs.check == 'flaky'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUNS: ${{ inputs.flaky-runs }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        working-directory: worker
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: worker
+          key: tests
+          save-if: false
+
+      - name: Repeat the Rust tests
+        working-directory: worker
+        run: |
+          set -uo pipefail
+          if ! [[ "$RUNS" =~ ^[0-9]+$ ]] || (( RUNS < 1 || RUNS > 50 )); then
+            echo "flaky-runs must be 1-50" >&2
+            exit 2
+          fi
+          cargo test --workspace --locked --no-run
+          failed=0
+          for run in $(seq 1 "$RUNS"); do
+            if ! cargo test --workspace --locked; then
+              failed=$((failed + 1))
+              echo "::error::Rust tests failed on run $run of $RUNS"
+            fi
+          done
+          echo "### Rust tests: $failed of $RUNS runs failed" >> "$GITHUB_STEP_SUMMARY"
+          exit $(( failed > 0 ))
+
+  mutation:
+    name: Mutation testing / tasks, leases and profile sync
+    if: inputs.check == 'all' || inputs.check == 'mutation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_USER: browsehub_test
+          POSTGRES_PASSWORD: browsehub-test-only
+          POSTGRES_DB: browsehub_test
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U browsehub_test -d browsehub_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      PGSQL_HOST: 127.0.0.1
+      PGSQL_PORT: "5432"
+      PGSQL_DATABASE: browsehub_test
+      PGSQL_USERNAME: browsehub_test
+      PGSQL_PASSWORD: browsehub-test-only
+    steps:
+      - name: Checkout BrowseHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: browsehub
+          persist-credentials: false
+
+      - name: Prepare PHP
+        uses: ./browsehub/.github/actions/prepare-php
+        with:
+          coverage: pcov
+
+      # Reports the score and every surviving mutant; there is no minimum yet because no
+      # baseline has been recorded (QUALITY-PROPOSALS.md, "Mutation baseline").
+      - name: Pest mutation testing
+        working-directory: browsehub
+        run: >-
+          vendor/bin/pest --mutate --covered-only
+          --class='BrowseHub\Application\Tasks,BrowseHub\Application\Sync,BrowseHub\Infrastructure\Repositories'

@@ -1,0 +1,16 @@
+{
+  "format": "coverage-floors/v1",
+  "floors": {
+    "packages/core/src": 78.3,
+    "packages/filament/src": 7.5,
+    "packages/proxyma-bridge/src": 33.2,
+    "packages/core/src/Application/Control": 89.1,
+    "packages/core/src/Application/Sync": 89.4,
+    "packages/core/src/Application/Tasks": 68.1,
+    "packages/core/src/Infrastructure/Challenges": 77.2,
+    "packages/core/src/Infrastructure/Repositories": 82.7,
+    "packages/core/src/Infrastructure/Storage": 68.1,
+    "packages/core/src/Laravel/Console": 84.9,
+    "packages/core/src/Laravel/Http": 83.8
+  }
+}

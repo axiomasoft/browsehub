@@ -45,7 +45,7 @@ it('matches all cross-runtime challenge-vectors.json conformance cases identical
             cookies: $cookies,
         );
 
-        expect($result->verdict)->toBe($case['expected_verdict'], 'Mismatch in vector: '.(string) $case['name']);
+        expect($result->verdict)->toBe($case['expected_verdict'], 'Mismatch in vector: '.$case['name']);
     }
 });
 
@@ -69,14 +69,14 @@ it('rejects ReDoS-unsafe title_regex patterns, unknown markers, and forbidden pu
             ->toThrow(InvalidArgumentException::class);
     }
 
-    expect(fn () => ChallengeProfilesOptions::fromArray([
+    expect(fn (): ChallengeProfilesOptions => ChallengeProfilesOptions::fromArray([
         'bad_marker' => [
             'schema_version' => 1,
             'challenge_markers' => [['type' => 'future_unknown']],
         ],
     ]))->toThrow(InvalidConfiguration::class);
 
-    expect(fn () => ChallengeProfilesOptions::fromArray([
+    expect(fn (): ChallengeProfilesOptions => ChallengeProfilesOptions::fromArray([
         'bad_cookie_domain' => [
             'schema_version' => 1,
             'cookie_sync_domains' => ['gov.ru'],

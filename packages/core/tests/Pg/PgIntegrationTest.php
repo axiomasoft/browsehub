@@ -57,7 +57,6 @@ it('enforces idempotent TaskQueueService enqueue while active and creates fresh 
         refererUrl: 'https://cdn.example.test/portal',
         allowedRedirectHosts: ['cdn.example.test'],
         expectedFilename: 'report.pdf',
-        challengeProfileKey: null,
         allowHtml: false,
         maxBytes: 1024 * 1024,
         contextPayload: ['source' => 'unit-test'],
@@ -340,10 +339,8 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
         targetUrl: 'https://cdn.example.test/doc.pdf',
         routePoolKey: 'pool-alpha',
         namespace: 'default',
-        refererUrl: null,
         allowedRedirectHosts: [],
         expectedFilename: 'doc.pdf',
-        challengeProfileKey: null,
         allowHtml: false,
         maxBytes: 100,
     ))->task);
