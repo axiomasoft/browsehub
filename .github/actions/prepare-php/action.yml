@@ -7,7 +7,7 @@ description: Check out the Packman and Proxyma path repositories, set up PHP, an
 inputs:
   php-version:
     description: PHP version for setup-php.
-    default: "8.4"
+    default: "8.5"
   coverage:
     description: Coverage driver for setup-php (none or pcov).
     default: none

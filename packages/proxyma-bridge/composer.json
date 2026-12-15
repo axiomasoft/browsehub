@@ -4,7 +4,7 @@
     "type": "library",
     "license": "proprietary",
     "require": {
-        "php": ">=8.4 <8.7",
+        "php": ">=8.5 <8.7",
         "axiomasoft/browsehub-core": "self.version",
         "axiomasoft/packman": "^0.1.2",
         "axiomasoft/packman-plugins": "^0.1.2",

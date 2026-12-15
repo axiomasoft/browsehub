@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "c6b6bac31ff7d75ccf62ac8b8da5922d",
+    "content-hash": "f69a49356ab58ff1aa1c37cf7997cad6",
     "packages": [
         {
             "name": "anourvalar/eloquent-serialize",
@@ -78,7 +78,7 @@
             "dist": {
                 "type": "path",
                 "url": "packages/core",
-                "reference": "ed5f65bc451124e7208b30e40f591632270897db"
+                "reference": "7847c454bd0833bf7eeda0c7d3603e40e76775d8"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
@@ -97,7 +97,7 @@
                 "illuminate/http": "^13.0",
                 "illuminate/routing": "^13.0",
                 "illuminate/support": "^13.0",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "psr/log": "^3.0",
                 "ramsey/uuid": "^4.7",
                 "symfony/http-foundation": "^7.4 || ^8.0"
@@ -154,7 +154,7 @@
             "dist": {
                 "type": "path",
                 "url": "packages/filament",
-                "reference": "03a4b557b375a3d445bff59a8e2d392c483aaaec"
+                "reference": "edf59ca1bcac126e15e18444746fe1aeb924166a"
             },
             "require": {
                 "axiomasoft/browsehub-core": "self.version",
@@ -162,7 +162,7 @@
                 "axiomasoft/packman-filament": "^0.1.2",
                 "axiomasoft/packman-panels": "^0.1.2",
                 "filament/filament": "^5.0",
-                "php": ">=8.4 <8.7"
+                "php": ">=8.5 <8.7"
             },
             "type": "library",
             "extra": {
@@ -205,7 +205,7 @@
             "dist": {
                 "type": "path",
                 "url": "packages/proxyma-bridge",
-                "reference": "f30980c94a50b41972bef38a2623f29b5aa27903"
+                "reference": "058285046f563905727ce125ba43db6a13d0395f"
             },
             "require": {
                 "axiomasoft/browsehub-core": "self.version",
@@ -216,7 +216,7 @@
                 "illuminate/database": "^13.0",
                 "illuminate/events": "^13.0",
                 "illuminate/support": "^13.0",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "psr/log": "^3.0"
             },
             "conflict": {
@@ -266,10 +266,10 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/core",
-                "reference": "ae5027104f002b5bd9b09d13e4d44cc3390397c0"
+                "reference": "b63fa0975e8ae331d341bb6a294fe15c31c34aca"
             },
             "require": {
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "psr/clock": "^1.0"
             },
             "suggest": {
@@ -354,7 +354,7 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/filament",
-                "reference": "279ed7d8c0d36e9915d047fafccf02231f5872b5"
+                "reference": "4a9cc9e92408aced955675ea24e270778589c2fa"
             },
             "require": {
                 "axiomasoft/packman": "^0.1",
@@ -364,7 +364,7 @@
                 "illuminate/database": "^12.0|^13.0",
                 "illuminate/support": "^12.0|^13.0",
                 "livewire/livewire": "^4.0",
-                "php": ">=8.4 <8.7"
+                "php": ">=8.5 <8.7"
             },
             "type": "library",
             "extra": {
@@ -417,7 +417,7 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/panels",
-                "reference": "94964451ec628cfa070bf3ec7c4dd2779e3fa62f"
+                "reference": "25588118a9b599dbad8019064426721e71f93c6c"
             },
             "require": {
                 "axiomasoft/packman": "^0.1",
@@ -425,7 +425,7 @@
                 "illuminate/contracts": "^12.0|^13.0",
                 "illuminate/database": "^12.0|^13.0",
                 "illuminate/support": "^12.0|^13.0",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "psr/clock": "^1.0"
             },
             "suggest": {
@@ -483,7 +483,7 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/plugins",
-                "reference": "88c1b548f115a4f46847276d870408122398f6b2"
+                "reference": "1ff53b10487ad19c837d7fad4f6c5b28825fe8ae"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.1",
@@ -491,7 +491,7 @@
                 "illuminate/container": "^12.0|^13.0",
                 "illuminate/contracts": "^12.0|^13.0",
                 "illuminate/support": "^12.0|^13.0",
-                "php": ">=8.4 <8.7"
+                "php": ">=8.5 <8.7"
             },
             "conflict": {
                 "axiomasoft/packman-schema": "<0.1.1"
@@ -550,7 +550,7 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/schema",
-                "reference": "d4b814c511a8e94a9a3e972c6223c060f6e9a79d"
+                "reference": "699c909fd46606fd52ff48de97c98a40ebd87fab"
             },
             "require": {
                 "axiomasoft/packman": "^0.1",
@@ -558,7 +558,7 @@
                 "illuminate/contracts": "^12.0|^13.0",
                 "illuminate/database": "^12.0|^13.0",
                 "illuminate/support": "^12.0|^13.0",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "psr/clock": "^1.0"
             },
             "type": "library",
@@ -612,7 +612,7 @@
             "dist": {
                 "type": "path",
                 "url": "../proxyma/packages/core",
-                "reference": "c5d8b4489273a395cd76730b2992dd1f5a9eae01"
+                "reference": "55b227fc353757caa44f8845f6dfe4a15ab94dbf"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
@@ -630,7 +630,7 @@
                 "illuminate/encryption": "^13.0",
                 "illuminate/events": "^13.0",
                 "illuminate/support": "^13.0",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "psr/log": "^3.0",
                 "symfony/http-foundation": "^7.4 || ^8.0",
                 "symfony/process": "^7.4 || ^8.0"
@@ -1130,16 +1130,16 @@
         },
         {
             "name": "composer/class-map-generator",
-            "version": "1.9.0",
+            "version": "1.9.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/composer/class-map-generator.git",
-                "reference": "5fa48e0e1992ea8a786df3ceca80625c9a643b75"
+                "reference": "9369ec81fa9c31e5e971966898dda6007bb58a0a"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/composer/class-map-generator/zipball/5fa48e0e1992ea8a786df3ceca80625c9a643b75",
-                "reference": "5fa48e0e1992ea8a786df3ceca80625c9a643b75",
+                "url": "https://api.github.com/repos/composer/class-map-generator/zipball/9369ec81fa9c31e5e971966898dda6007bb58a0a",
+                "reference": "9369ec81fa9c31e5e971966898dda6007bb58a0a",
                 "shasum": ""
             },
             "require": {
@@ -1183,7 +1183,7 @@
             ],
             "support": {
                 "issues": "https://github.com/composer/class-map-generator/issues",
-                "source": "https://github.com/composer/class-map-generator/tree/1.9.0"
+                "source": "https://github.com/composer/class-map-generator/tree/1.9.1"
             },
             "funding": [
                 {
@@ -1195,8 +1195,8 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-11-03T10:10:19+00:00",
-            "published-time": "2026-11-03T10:12:49+00:00"
+            "time": "2026-12-14T10:38:23+00:00",
+            "published-time": "2026-12-14T10:50:02+00:00"
         },
         {
             "name": "composer/pcre",
@@ -2885,16 +2885,16 @@
         },
         {
             "name": "laravel/framework",
-            "version": "v13.46.0",
+            "version": "v13.47.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/laravel/framework.git",
-                "reference": "7129f8a374a0fa604800440050edb827a3d9113e"
+                "reference": "bc2c3c7b9b24767c9b70616a4071e4f007288797"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/laravel/framework/zipball/7129f8a374a0fa604800440050edb827a3d9113e",
-                "reference": "7129f8a374a0fa604800440050edb827a3d9113e",
+                "url": "https://api.github.com/repos/laravel/framework/zipball/bc2c3c7b9b24767c9b70616a4071e4f007288797",
+                "reference": "bc2c3c7b9b24767c9b70616a4071e4f007288797",
                 "shasum": ""
             },
             "require": {
@@ -2931,7 +2931,7 @@
                 "psr/simple-cache": "^1.0 || ^2.0 || ^3.0",
                 "ramsey/uuid": "^4.7",
                 "symfony/console": "^7.4.0 || ^8.0.0",
-                "symfony/error-handler": "^7.4.0 || ^8.0.0",
+                "symfony/error-handler": "^7.4.14 || ^8.0.14",
                 "symfony/finder": "^7.4.0 || ^8.0.0",
                 "symfony/http-foundation": "^7.4.0 || ^8.0.0",
                 "symfony/http-kernel": "^7.4.0 || ^8.0.0",
@@ -3114,8 +3114,8 @@
                 "issues": "https://github.com/laravel/framework/issues",
                 "source": "https://github.com/laravel/framework"
             },
-            "time": "2026-12-08T15:33:02+00:00",
-            "published-time": "2026-12-08T15:33:14+00:00"
+            "time": "2026-12-15T13:58:42+00:00",
+            "published-time": "2026-12-15T13:58:51+00:00"
         },
         {
             "name": "laravel/prompts",
@@ -3989,16 +3989,16 @@
         },
         {
             "name": "livewire/livewire",
-            "version": "v4.4.12",
+            "version": "v4.4.13",
             "source": {
                 "type": "git",
                 "url": "https://github.com/livewire/livewire.git",
-                "reference": "95088069cfd8f648769c4b326395a38b893bf5b0"
+                "reference": "d51410aeccd61d16cf00ec584ca474ceb87195a9"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/livewire/livewire/zipball/95088069cfd8f648769c4b326395a38b893bf5b0",
-                "reference": "95088069cfd8f648769c4b326395a38b893bf5b0",
+                "url": "https://api.github.com/repos/livewire/livewire/zipball/d51410aeccd61d16cf00ec584ca474ceb87195a9",
+                "reference": "d51410aeccd61d16cf00ec584ca474ceb87195a9",
                 "shasum": ""
             },
             "require": {
@@ -4053,7 +4053,7 @@
             "description": "A front-end framework for Laravel.",
             "support": {
                 "issues": "https://github.com/livewire/livewire/issues",
-                "source": "https://github.com/livewire/livewire/tree/v4.4.12"
+                "source": "https://github.com/livewire/livewire/tree/v4.4.13"
             },
             "funding": [
                 {
@@ -4061,8 +4061,8 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-12-07T16:18:20+00:00",
-            "published-time": "2026-12-07T18:49:01+00:00"
+            "time": "2026-12-14T16:10:01+00:00",
+            "published-time": "2026-12-14T16:12:11+00:00"
         },
         {
             "name": "monolog/monolog",
@@ -9170,7 +9170,7 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/devtools",
-                "reference": "cd5db1ac65dd4f156e535a676c0ded311f25f054"
+                "reference": "f14a390d6a25159cc0b75773d699b1ea501cfe9e"
             },
             "require": {
                 "axiomasoft/packman": "^0.1",
@@ -9178,7 +9178,7 @@
                 "nette/neon": "^3.4",
                 "nikic/php-parser": "^5.4",
                 "opis/json-schema": "^2.4",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "phpstan/phpdoc-parser": "^2.1",
                 "rector/rector": "^2.0",
                 "symfony/console": "^7.2|^8.0",
@@ -9239,7 +9239,7 @@
             "dist": {
                 "type": "path",
                 "url": "../packman/packages/testkit",
-                "reference": "db27f92bb64865f40d7a7ae92691b6d8db9bfec0"
+                "reference": "39cabdc25471ac13fb8e0112f58af8377d73d648"
             },
             "require": {
                 "axiomasoft/packman": "^0.1",
@@ -9252,7 +9252,7 @@
                 "illuminate/testing": "^12.0|^13.0",
                 "opis/json-schema": "^2.4",
                 "orchestra/testbench": "^10.0|^11.0",
-                "php": ">=8.4 <8.7",
+                "php": ">=8.5 <8.7",
                 "phpunit/phpunit": "^11.5|^12.0|^13.0"
             },
             "suggest": {
@@ -9308,7 +9308,7 @@
             "dist": {
                 "type": "path",
                 "url": "../proxyma/packages/filament",
-                "reference": "acf4b5eab2cc358aa4a0a5f632f47e7d7a5e89c5"
+                "reference": "b7c71cd06e04d3ec438cc51685025a5d50666d02"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
@@ -9316,7 +9316,7 @@
                 "axiomasoft/packman-panels": "^0.1.2",
                 "axiomasoft/proxyma-core": "self.version",
                 "filament/filament": "^5.0",
-                "php": ">=8.4 <8.7"
+                "php": ">=8.5 <8.7"
             },
             "type": "library",
             "extra": {
@@ -13127,27 +13127,27 @@
         },
         {
             "name": "sebastian/comparator",
-            "version": "8.4.0",
+            "version": "8.4.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/sebastianbergmann/comparator.git",
-                "reference": "3b070e608146cba00fd6fd1f0ffba89e5a8897fb"
+                "reference": "30c8991bd39dfa61c4d6b55ea520441cd900c475"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/sebastianbergmann/comparator/zipball/3b070e608146cba00fd6fd1f0ffba89e5a8897fb",
-                "reference": "3b070e608146cba00fd6fd1f0ffba89e5a8897fb",
+                "url": "https://api.github.com/repos/sebastianbergmann/comparator/zipball/30c8991bd39dfa61c4d6b55ea520441cd900c475",
+                "reference": "30c8991bd39dfa61c4d6b55ea520441cd900c475",
                 "shasum": ""
             },
             "require": {
                 "ext-dom": "*",
                 "ext-mbstring": "*",
                 "php": ">=8.4",
-                "sebastian/diff": "^9.0",
-                "sebastian/exporter": "^8.2"
+                "sebastian/diff": "^9.0.1",
+                "sebastian/exporter": "^8.2.1"
             },
             "require-dev": {
-                "phpunit/phpunit": "^13.3"
+                "phpunit/phpunit": "^13.5.2"
             },
             "suggest": {
                 "ext-bcmath": "For comparing BcMath\\Number objects"
@@ -13195,7 +13195,7 @@
             "support": {
                 "issues": "https://github.com/sebastianbergmann/comparator/issues",
                 "security": "https://github.com/sebastianbergmann/comparator/security/policy",
-                "source": "https://github.com/sebastianbergmann/comparator/tree/8.4.0"
+                "source": "https://github.com/sebastianbergmann/comparator/tree/8.4.1"
             },
             "funding": [
                 {
@@ -13209,35 +13209,31 @@
                 {
                     "url": "https://thanks.dev/u/gh/sebastianbergmann",
                     "type": "thanks_dev"
-                },
-                {
-                    "url": "https://tidelift.com/funding/github/packagist/sebastian/comparator",
-                    "type": "tidelift"
                 }
             ],
-            "time": "2026-08-07T07:23:13+00:00",
-            "published-time": "2026-08-07T07:23:29+00:00"
+            "time": "2026-12-14T09:38:14+00:00",
+            "published-time": "2026-12-14T09:40:00+00:00"
         },
         {
             "name": "sebastian/complexity",
-            "version": "6.0.0",
+            "version": "6.0.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/sebastianbergmann/complexity.git",
-                "reference": "c5651c795c98093480df79350cb050813fc7a2f3"
+                "reference": "d05bccb05f67b04812d6a3194f7c9c839075c931"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/sebastianbergmann/complexity/zipball/c5651c795c98093480df79350cb050813fc7a2f3",
-                "reference": "c5651c795c98093480df79350cb050813fc7a2f3",
+                "url": "https://api.github.com/repos/sebastianbergmann/complexity/zipball/d05bccb05f67b04812d6a3194f7c9c839075c931",
+                "reference": "d05bccb05f67b04812d6a3194f7c9c839075c931",
                 "shasum": ""
             },
             "require": {
-                "nikic/php-parser": "^5.0",
+                "nikic/php-parser": "^5.10.0",
                 "php": ">=8.4"
             },
             "require-dev": {
-                "phpunit/phpunit": "^13.0"
+                "phpunit/phpunit": "^13.5.2"
             },
             "type": "library",
             "extra": {
@@ -13266,7 +13262,7 @@
             "support": {
                 "issues": "https://github.com/sebastianbergmann/complexity/issues",
                 "security": "https://github.com/sebastianbergmann/complexity/security/policy",
-                "source": "https://github.com/sebastianbergmann/complexity/tree/6.0.0"
+                "source": "https://github.com/sebastianbergmann/complexity/tree/6.0.1"
             },
             "funding": [
                 {
@@ -13280,14 +13276,10 @@
                 {
                     "url": "https://thanks.dev/u/gh/sebastianbergmann",
                     "type": "thanks_dev"
-                },
-                {
-                    "url": "https://tidelift.com/funding/github/packagist/sebastian/complexity",
-                    "type": "tidelift"
                 }
             ],
-            "time": "2026-02-06T04:41:32+00:00",
-            "published-time": "2026-02-06T04:41:49+00:00"
+            "time": "2026-12-15T13:30:35+00:00",
+            "published-time": "2026-12-15T13:31:08+00:00"
         },
         {
             "name": "sebastian/diff",
@@ -14655,7 +14647,7 @@
     "prefer-stable": true,
     "prefer-lowest": false,
     "platform": {
-        "php": ">=8.4 <8.7"
+        "php": ">=8.5 <8.7"
     },
     "platform-dev": {},
     "plugin-api-version": "2.11.0"

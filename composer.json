@@ -48,7 +48,7 @@
         }
     ],
     "require": {
-        "php": ">=8.4 <8.7",
+        "php": ">=8.5 <8.7",
         "axiomasoft/browsehub-core": "^1.0",
         "axiomasoft/browsehub-filament": "^1.0",
         "axiomasoft/browsehub-proxyma-bridge": "^1.0",

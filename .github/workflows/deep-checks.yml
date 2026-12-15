@@ -35,7 +35,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PACKMAN_REF: 3acb1e0d95488d493919d2d20ea7d73b07c1dfc6
+  PACKMAN_REF: 909b7472e57af20eb65e85bbc7434a2c912655bb
   PROXYMA_REF: 68e3c896b906815b63b72ee7068133ee5a10c29c
   COMPOSER_CACHE_DIR: /tmp/composer-cache
   CARGO_TERM_COLOR: always

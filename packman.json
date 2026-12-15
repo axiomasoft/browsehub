@@ -2,7 +2,7 @@
     "schema_version": 1,
     "name": "axiomasoft/browsehub-monorepo",
     "profile": "laravel-package",
-    "php": "^8.4",
+    "php": "^8.5",
     "phpstan_level": "max",
     "provider_max_lines": 80,
     "packages": [
