@@ -2097,6 +2097,7 @@ async fn run_driver_download(
     local_proxy_port: Option<u16>,
     proxy_generation: Option<String>,
     allow_html: bool,
+    challenge_profile: ChallengeProfile,
     cookie_domain: Option<String>,
     cancel: CancellationToken,
 ) {
@@ -2109,6 +2110,7 @@ async fn run_driver_download(
         expected_filename: expected_filename.clone(),
         max_bytes,
         allow_html,
+        challenge_profile,
         proxy_mode,
         local_proxy_port,
         proxy_generation: proxy_generation.clone(),
@@ -2125,27 +2127,20 @@ async fn run_driver_download(
                     .exported_domain
                     .or(cookie_domain)
                     .unwrap_or_else(|| "default".to_string());
-                let now_secs = (now_unix_ms() / 1000) as i64;
-                let header = cookies
-                    .build_cookie_header(&domain, "/", true, None, now_secs)
-                    .to_string();
-                if !header.is_empty() {
-                    let mut guard = rt.shared.write().await;
-                    let prefixes = guard
-                        .profile_session_prefixes
-                        .get(&profile)
-                        .cloned()
-                        .unwrap_or_default();
-                    guard.session_store.upsert(
-                        &profile,
-                        &domain,
-                        proxy_generation,
-                        header,
-                        staged.exported_user_agent,
-                        None,
-                        &prefixes,
-                    );
-                }
+                let mut guard = rt.shared.write().await;
+                let prefixes = guard
+                    .profile_session_prefixes
+                    .get(&profile)
+                    .cloned()
+                    .unwrap_or_default();
+                guard.session_store.upsert_chips(
+                    &profile,
+                    &domain,
+                    proxy_generation,
+                    cookies,
+                    staged.exported_user_agent,
+                    &prefixes,
+                );
             }
 
             let final_name = staged.filename.or(expected_filename);
@@ -3337,6 +3332,7 @@ async fn sync_once(state: &mut SyncState<'_>) -> Result<()> {
                 proxy_port,
                 proxy_gen,
                 allow_html,
+                challenge_profile,
                 cookie_domain,
                 job_cancel,
             ));
@@ -3548,6 +3544,7 @@ async fn run_session_broker_download(
             local_proxy_port,
             proxy_generation,
             allow_html,
+            challenge_profile,
             cookie_domain,
             cancel,
         )

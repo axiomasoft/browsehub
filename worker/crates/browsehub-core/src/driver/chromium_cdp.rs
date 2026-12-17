@@ -1,3 +1,4 @@
+use crate::challenge::{ChallengeDetector, ChallengeInput, Verdict};
 use crate::{env, os};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
@@ -27,10 +28,13 @@ pub const MAX_CONCURRENT_CONTEXTS: usize = 32;
 pub const DEFAULT_MAX_TASKS_PER_SHARD: u64 = 100;
 pub const DEFAULT_NAVIGATION_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(45);
 
 const DEFAULT_WINDOW_SIZE: (u32, u32) = (1366, 768);
 const CDP_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const ABORTED_DOWNLOAD_GRACE: Duration = Duration::from_secs(5);
+const UNEXPECTED_HTML_REDIRECT_GRACE: Duration = Duration::from_secs(3);
+const MAX_CHALLENGE_HOPS: usize = 5;
 const DOWNLOAD_FILE_POLL_ATTEMPTS: usize = 20;
 const DOWNLOAD_FILE_POLL_DELAY: Duration = Duration::from_millis(50);
 
@@ -54,6 +58,7 @@ pub struct ChromiumCdpConfig {
     pub max_tasks_per_shard: u64,
     pub navigation_timeout: Duration,
     pub download_timeout: Duration,
+    pub challenge_timeout: Duration,
     pub shard_root_dir: PathBuf,
 }
 
@@ -77,6 +82,7 @@ impl ChromiumCdpConfig {
             max_tasks_per_shard: DEFAULT_MAX_TASKS_PER_SHARD,
             navigation_timeout: DEFAULT_NAVIGATION_TIMEOUT,
             download_timeout: DEFAULT_DOWNLOAD_TIMEOUT,
+            challenge_timeout: DEFAULT_CHALLENGE_TIMEOUT,
             shard_root_dir,
         }
     }
@@ -127,11 +133,32 @@ impl Default for ProfileBindingState {
 }
 
 struct ShardHandle {
+    shard_id: u64,
     client: Arc<CdpPipeClient>,
     user_data_dir: PathBuf,
     user_agent: Option<String>,
     started_at: Instant,
     cleaned: AtomicBool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyBindingSignature {
+    mode: String,
+    local_proxy_port: Option<u16>,
+    proxy_generation: Option<String>,
+}
+
+struct ProfileContextEntry {
+    shard_id: u64,
+    client: Arc<CdpPipeClient>,
+    browser_context_id: String,
+    download_dir: PathBuf,
+    proxy_signature: ProxyBindingSignature,
+}
+
+struct SavedProfileCookies {
+    proxy_signature: ProxyBindingSignature,
+    cookies: Vec<Value>,
 }
 
 impl ShardHandle {
@@ -258,23 +285,17 @@ impl Drop for SingleflightGuard {
     }
 }
 
-struct ContextCleanupGuard {
+struct TargetCleanupGuard {
     client: Arc<CdpPipeClient>,
-    browser_context_id: String,
-    temp_download_dir: Option<PathBuf>,
+    target_id: String,
     disarmed: bool,
 }
 
-impl ContextCleanupGuard {
-    fn new(
-        client: Arc<CdpPipeClient>,
-        browser_context_id: String,
-        temp_download_dir: Option<PathBuf>,
-    ) -> Self {
+impl TargetCleanupGuard {
+    fn new(client: Arc<CdpPipeClient>, target_id: String) -> Self {
         Self {
             client,
-            browser_context_id,
-            temp_download_dir,
+            target_id,
             disarmed: false,
         }
     }
@@ -284,35 +305,29 @@ impl ContextCleanupGuard {
         let _ = self
             .client
             .send_with_timeout(
-                "Target.disposeBrowserContext",
-                json!({ "browserContextId": self.browser_context_id }),
+                "Target.closeTarget",
+                json!({ "targetId": self.target_id }),
                 None,
                 CDP_CONTROL_TIMEOUT,
             )
             .await;
-        if let Some(dir) = &self.temp_download_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
 }
 
-impl Drop for ContextCleanupGuard {
+impl Drop for TargetCleanupGuard {
     fn drop(&mut self) {
         if self.disarmed {
             return;
         }
         self.disarmed = true;
-        if let Some(dir) = &self.temp_download_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
         let client = Arc::clone(&self.client);
-        let context_id = self.browser_context_id.clone();
+        let target_id = self.target_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = client
                     .send_with_timeout(
-                        "Target.disposeBrowserContext",
-                        json!({ "browserContextId": context_id }),
+                        "Target.closeTarget",
+                        json!({ "targetId": target_id }),
                         None,
                         CDP_CONTROL_TIMEOUT,
                     )
@@ -330,7 +345,7 @@ enum NavigationResult {
         final_url: String,
     },
     InlineDocument {
-        request_id: String,
+        bytes: Vec<u8>,
         content_type: Option<String>,
         content_disposition_filename: Option<String>,
         final_url: String,
@@ -339,12 +354,14 @@ enum NavigationResult {
 }
 
 /// Concrete `BrowserDriver` running a sharded headless Chromium process over
-/// `--remote-debugging-pipe` with per-task isolated `BrowserContext`s.
+/// `--remote-debugging-pipe` with per-profile persistent `BrowserContext`s.
 pub struct ChromiumCdpDriver {
     config: ChromiumCdpConfig,
     resolved_binary: Option<PathBuf>,
     spki_hashes: Vec<String>,
     shard_state: Arc<Mutex<CdpShardState>>,
+    profile_contexts: Arc<Mutex<HashMap<String, ProfileContextEntry>>>,
+    profile_cookies: Arc<RwLock<HashMap<String, SavedProfileCookies>>>,
     concurrency_semaphore: Arc<Semaphore>,
     singleflight: SingleflightMap,
     profiles: RwLock<HashMap<String, ProfileBindingState>>,
@@ -357,6 +374,9 @@ impl ChromiumCdpDriver {
             .clamp(MIN_CONCURRENT_CONTEXTS, MAX_CONCURRENT_CONTEXTS);
         if config.max_tasks_per_shard == 0 {
             config.max_tasks_per_shard = DEFAULT_MAX_TASKS_PER_SHARD;
+        }
+        if config.challenge_timeout.is_zero() {
+            config.challenge_timeout = DEFAULT_CHALLENGE_TIMEOUT;
         }
 
         let resolved_binary = config.resolve_binary();
@@ -372,6 +392,8 @@ impl ChromiumCdpDriver {
             resolved_binary,
             spki_hashes,
             shard_state: Arc::new(Mutex::new(CdpShardState::default())),
+            profile_contexts: Arc::new(Mutex::new(HashMap::new())),
+            profile_cookies: Arc::new(RwLock::new(HashMap::new())),
             concurrency_semaphore: semaphore,
             singleflight: Arc::new(Mutex::new(HashMap::new())),
             profiles: RwLock::new(HashMap::new()),
@@ -487,7 +509,9 @@ impl ChromiumCdpDriver {
             }
         };
 
+        static NEXT_SHARD_ID: AtomicU64 = AtomicU64::new(1);
         let handle = Arc::new(ShardHandle {
+            shard_id: NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed),
             client,
             user_data_dir,
             user_agent,
@@ -505,6 +529,13 @@ impl ChromiumCdpDriver {
     }
 
     async fn shutdown_shard(&self) -> bool {
+        {
+            let mut contexts = self.profile_contexts.lock().await;
+            contexts.clear();
+        }
+        if let Ok(mut cookies) = self.profile_cookies.write() {
+            cookies.clear();
+        }
         let old = {
             let mut state = self.shard_state.lock().await;
             state.shard.take()
@@ -514,6 +545,214 @@ impl ChromiumCdpDriver {
             true
         } else {
             false
+        }
+    }
+
+    async fn invalidate_profile_context(&self, profile: &str, clear_cookies: bool) {
+        if clear_cookies && let Ok(mut cookies) = self.profile_cookies.write() {
+            cookies.remove(profile);
+        }
+        let removed = {
+            let mut contexts = self.profile_contexts.lock().await;
+            contexts.remove(profile)
+        };
+        if let Some(entry) = removed
+            && entry.client.is_alive()
+        {
+            let _ = entry
+                .client
+                .send_with_timeout(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": entry.browser_context_id }),
+                    None,
+                    CDP_CONTROL_TIMEOUT,
+                )
+                .await;
+        }
+    }
+
+    async fn acquire_profile_context(
+        &self,
+        shard: &ShardHandle,
+        profile: &str,
+        proxy_sig: &ProxyBindingSignature,
+    ) -> Result<(String, PathBuf, bool)> {
+        let mut contexts = self.profile_contexts.lock().await;
+
+        if let Some(existing) = contexts.get(profile) {
+            if existing.shard_id == shard.shard_id
+                && existing.client.is_alive()
+                && &existing.proxy_signature == proxy_sig
+            {
+                create_private_dir(&existing.download_dir)?;
+                return Ok((
+                    existing.browser_context_id.clone(),
+                    existing.download_dir.clone(),
+                    true,
+                ));
+            }
+            let stale = contexts.remove(profile).expect("checked above");
+            if stale.proxy_signature != *proxy_sig
+                && let Ok(mut cookies) = self.profile_cookies.write()
+            {
+                cookies.remove(profile);
+            }
+            if stale.client.is_alive() {
+                let stale_client = Arc::clone(&stale.client);
+                let stale_ctx_id = stale.browser_context_id;
+                tokio::spawn(async move {
+                    let _ = stale_client
+                        .send_with_timeout(
+                            "Target.disposeBrowserContext",
+                            json!({ "browserContextId": stale_ctx_id }),
+                            None,
+                            CDP_CONTROL_TIMEOUT,
+                        )
+                        .await;
+                });
+            }
+        }
+
+        let mut context_params = serde_json::Map::new();
+        context_params.insert("disposeOnDetach".to_string(), Value::Bool(false));
+        if proxy_sig.mode == "proxy" {
+            let port = proxy_sig
+                .local_proxy_port
+                .ok_or_else(|| anyhow!("missing local loopback proxy port"))?;
+            context_params.insert(
+                "proxyServer".to_string(),
+                Value::String(format!("http://127.0.0.1:{port}")),
+            );
+            context_params.insert(
+                "proxyBypassList".to_string(),
+                Value::String("<-loopback>".to_string()),
+            );
+        }
+
+        let ctx_res = shard
+            .client
+            .send_with_timeout(
+                "Target.createBrowserContext",
+                Value::Object(context_params),
+                None,
+                CDP_CONTROL_TIMEOUT,
+            )
+            .await
+            .context("Target.createBrowserContext failed")?;
+
+        let browser_context_id = ctx_res
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Target.createBrowserContext returned empty browserContextId"))?
+            .to_string();
+
+        let download_dir = shard
+            .user_data_dir
+            .join("downloads")
+            .join(sanitize_name(profile));
+        if let Err(err) = create_private_dir(&download_dir) {
+            let _ = shard
+                .client
+                .send_with_timeout(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": browser_context_id }),
+                    None,
+                    CDP_CONTROL_TIMEOUT,
+                )
+                .await;
+            return Err(err);
+        }
+
+        if let Err(err) = shard
+            .client
+            .send_with_timeout(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allowAndName",
+                    "downloadPath": download_dir.to_string_lossy(),
+                    "browserContextId": browser_context_id,
+                    "eventsEnabled": true,
+                }),
+                None,
+                CDP_CONTROL_TIMEOUT,
+            )
+            .await
+            .context("Browser.setDownloadBehavior failed")
+        {
+            let _ = shard
+                .client
+                .send_with_timeout(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": browser_context_id }),
+                    None,
+                    CDP_CONTROL_TIMEOUT,
+                )
+                .await;
+            return Err(err);
+        }
+
+        let restore_cookies = {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            self.profile_cookies
+                .read()
+                .ok()
+                .and_then(|map| {
+                    map.get(profile)
+                        .filter(|saved| &saved.proxy_signature == proxy_sig)
+                        .map(|saved| sanitize_cdp_cookies_for_set(&saved.cookies, now_secs))
+                })
+                .unwrap_or_default()
+        };
+        if !restore_cookies.is_empty() {
+            let _ = shard
+                .client
+                .send_with_timeout(
+                    "Storage.setCookies",
+                    json!({
+                        "cookies": restore_cookies,
+                        "browserContextId": browser_context_id,
+                    }),
+                    None,
+                    CDP_CONTROL_TIMEOUT,
+                )
+                .await;
+        }
+
+        contexts.insert(
+            profile.to_string(),
+            ProfileContextEntry {
+                shard_id: shard.shard_id,
+                client: Arc::clone(&shard.client),
+                browser_context_id: browser_context_id.clone(),
+                download_dir: download_dir.clone(),
+                proxy_signature: proxy_sig.clone(),
+            },
+        );
+
+        Ok((browser_context_id, download_dir, false))
+    }
+
+    fn save_profile_cookies(
+        &self,
+        profile: &str,
+        proxy_sig: &ProxyBindingSignature,
+        raw_cookies: Vec<Value>,
+    ) {
+        if raw_cookies.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.profile_cookies.write() {
+            guard.insert(
+                profile.to_string(),
+                SavedProfileCookies {
+                    proxy_signature: proxy_sig.clone(),
+                    cookies: raw_cookies,
+                },
+            );
         }
     }
 
@@ -585,96 +824,21 @@ impl ChromiumCdpDriver {
     ) -> Result<DriverDownloadOutcome> {
         let _permit = self.acquire_concurrency_permit(&req.cancel).await?;
         let shard = self.ensure_shard(true).await?;
-        let client = Arc::clone(&shard.client);
 
         create_private_dir(&req.staging_dir)?;
-        let temp_download_dir = req.staging_dir.join(format!(".cdp-dl-{}", unique_token()));
-        create_private_dir(&temp_download_dir)?;
 
-        let mut context_params = serde_json::Map::new();
-        context_params.insert("disposeOnDetach".to_string(), Value::Bool(true));
-        if mode == "proxy" {
-            let port = req
-                .local_proxy_port
-                .ok_or_else(|| anyhow!("missing local loopback proxy port"))?;
-            context_params.insert(
-                "proxyServer".to_string(),
-                Value::String(format!("http://127.0.0.1:{port}")),
-            );
-            context_params.insert(
-                "proxyBypassList".to_string(),
-                Value::String("<-loopback>".to_string()),
-            );
-        }
-
-        let ctx_res = match client
-            .send_with_timeout(
-                "Target.createBrowserContext",
-                Value::Object(context_params),
-                None,
-                CDP_CONTROL_TIMEOUT,
-            )
-            .await
-        {
-            Ok(val) => val,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&temp_download_dir);
-                return Err(err).context("Target.createBrowserContext failed");
-            }
+        let proxy_sig = ProxyBindingSignature {
+            mode: mode.to_string(),
+            local_proxy_port: req.local_proxy_port,
+            proxy_generation: req.proxy_generation.clone(),
         };
 
-        let browser_context_id = match ctx_res
-            .get("browserContextId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            Some(id) => id.to_string(),
-            None => {
-                let _ = fs::remove_dir_all(&temp_download_dir);
-                bail!("Target.createBrowserContext returned empty browserContextId");
-            }
-        };
+        let (mut browser_context_id, mut download_dir, reused) = self
+            .acquire_profile_context(&shard, &req.profile, &proxy_sig)
+            .await?;
 
-        let cleanup_guard = ContextCleanupGuard::new(
-            Arc::clone(&client),
-            browser_context_id.clone(),
-            Some(temp_download_dir.clone()),
-        );
-
-        let staged_res = self
-            .execute_in_context(&shard, &browser_context_id, &temp_download_dir, req)
-            .await;
-
-        cleanup_guard.cleanup().await;
-
-        staged_res.map(|staged| DriverDownloadOutcome::Staged(Box::new(staged)))
-    }
-
-    async fn execute_in_context(
-        &self,
-        shard: &ShardHandle,
-        browser_context_id: &str,
-        temp_download_dir: &Path,
-        req: &DriverDownloadRequest,
-    ) -> Result<DriverStagedDownload> {
-        let client = &shard.client;
-
-        client
-            .send_with_timeout(
-                "Browser.setDownloadBehavior",
-                json!({
-                    "behavior": "allowAndName",
-                    "downloadPath": temp_download_dir.to_string_lossy(),
-                    "browserContextId": browser_context_id,
-                    "eventsEnabled": true,
-                }),
-                None,
-                CDP_CONTROL_TIMEOUT,
-            )
-            .await
-            .context("Browser.setDownloadBehavior failed")?;
-
-        let target_res = client
+        let target_res = match shard
+            .client
             .send_with_timeout(
                 "Target.createTarget",
                 json!({
@@ -685,7 +849,32 @@ impl ChromiumCdpDriver {
                 CDP_CONTROL_TIMEOUT,
             )
             .await
-            .context("Target.createTarget failed")?;
+        {
+            Ok(val) => val,
+            Err(_) if reused => {
+                // Persistent context may have been closed out-of-band; recreate and restore cookies.
+                self.invalidate_profile_context(&req.profile, false).await;
+                let fresh = self
+                    .acquire_profile_context(&shard, &req.profile, &proxy_sig)
+                    .await?;
+                browser_context_id = fresh.0;
+                download_dir = fresh.1;
+                shard
+                    .client
+                    .send_with_timeout(
+                        "Target.createTarget",
+                        json!({
+                            "url": "about:blank",
+                            "browserContextId": browser_context_id,
+                        }),
+                        None,
+                        CDP_CONTROL_TIMEOUT,
+                    )
+                    .await
+                    .context("Target.createTarget failed")?
+            }
+            Err(err) => return Err(err).context("Target.createTarget failed"),
+        };
 
         let target_id = target_res
             .get("targetId")
@@ -693,6 +882,48 @@ impl ChromiumCdpDriver {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("Target.createTarget returned empty targetId"))?
             .to_string();
+
+        let target_guard = TargetCleanupGuard::new(Arc::clone(&shard.client), target_id.clone());
+
+        let staged_res = self
+            .execute_in_target(
+                &shard,
+                &browser_context_id,
+                &target_id,
+                &download_dir,
+                req,
+                &proxy_sig,
+            )
+            .await;
+
+        target_guard.cleanup().await;
+
+        if staged_res.is_err() && shard.client.is_alive() {
+            let _ = self
+                .export_context_session(
+                    &shard,
+                    &browser_context_id,
+                    &req.source_url,
+                    &req.source_url,
+                    &req.profile,
+                    &proxy_sig,
+                )
+                .await;
+        }
+
+        staged_res.map(|staged| DriverDownloadOutcome::Staged(Box::new(staged)))
+    }
+
+    async fn execute_in_target(
+        &self,
+        shard: &ShardHandle,
+        browser_context_id: &str,
+        target_id: &str,
+        download_dir: &Path,
+        req: &DriverDownloadRequest,
+        proxy_sig: &ProxyBindingSignature,
+    ) -> Result<DriverStagedDownload> {
+        let client = &shard.client;
 
         let attach_res = client
             .send_with_timeout(
@@ -734,6 +965,23 @@ impl ChromiumCdpDriver {
             .await
             .context("Network.enable failed")?;
 
+        if let Some(lang) = req
+            .challenge_profile
+            .accept_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = client
+                .send_with_timeout(
+                    "Network.setExtraHTTPHeaders",
+                    json!({ "headers": { "Accept-Language": lang } }),
+                    Some(&session_id),
+                    CDP_CONTROL_TIMEOUT,
+                )
+                .await;
+        }
+
         let mut events_rx = client.subscribe_events();
 
         let mut nav_params = serde_json::Map::new();
@@ -761,7 +1009,7 @@ impl ChromiumCdpDriver {
             .get("frameId")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| target_id.clone());
+            .unwrap_or_else(|| target_id.to_string());
 
         let nav_aborted = if let Some(err_text) = nav_res
             .get("errorText")
@@ -770,6 +1018,18 @@ impl ChromiumCdpDriver {
         {
             if err_text == "net::ERR_ABORTED" {
                 true
+            } else if err_text == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" {
+                if let Some(code) = extract_http_error_status(
+                    &mut events_rx,
+                    &session_id,
+                    target_id,
+                    &main_frame_id,
+                )
+                .await
+                {
+                    return Err(DriverDownloadError::HttpStatus(code).into());
+                }
+                bail!("navigation failed for '{}': {}", req.source_url, err_text);
             } else {
                 bail!("navigation failed for '{}': {}", req.source_url, err_text);
             }
@@ -779,9 +1039,10 @@ impl ChromiumCdpDriver {
 
         let nav_outcome = self
             .wait_for_navigation_or_download(
+                client,
                 &mut events_rx,
                 &session_id,
-                &target_id,
+                target_id,
                 &main_frame_id,
                 nav_aborted,
                 req,
@@ -796,14 +1057,20 @@ impl ChromiumCdpDriver {
                     content_type,
                     final_url,
                 } => {
-                    let downloaded_file =
-                        wait_for_downloaded_file(temp_download_dir, &guid).await?;
-                    let (staging_path, sha256, size_bytes) = finalize_downloaded_file(
+                    let downloaded_file = wait_for_downloaded_file(download_dir, &guid).await?;
+                    let finalized = finalize_downloaded_file(
                         &downloaded_file,
                         &req.staging_dir,
                         &req.job_id,
                         req.max_bytes,
-                    )?;
+                    );
+                    let (staging_path, sha256, size_bytes) = match finalized {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            let _ = fs::remove_file(&downloaded_file);
+                            return Err(err);
+                        }
+                    };
                     let filename = suggested_filename
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| req.expected_filename.clone());
@@ -818,7 +1085,7 @@ impl ChromiumCdpDriver {
                     )
                 }
                 NavigationResult::InlineDocument {
-                    request_id,
+                    bytes,
                     content_type,
                     content_disposition_filename,
                     final_url,
@@ -829,32 +1096,6 @@ impl ChromiumCdpDriver {
                     {
                         return Err(DriverDownloadError::HttpStatus(code).into());
                     }
-                    let body_res = client
-                        .send_with_timeout(
-                            "Network.getResponseBody",
-                            json!({ "requestId": request_id }),
-                            Some(&session_id),
-                            self.config.download_timeout,
-                        )
-                        .await
-                        .context("Network.getResponseBody failed")?;
-
-                    let body_str = body_res
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow!("Network.getResponseBody missing 'body' field"))?;
-                    let base64_encoded = body_res
-                        .get("base64Encoded")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-
-                    let bytes = if base64_encoded {
-                        BASE64_STANDARD
-                            .decode(body_str.as_bytes())
-                            .context("failed to base64-decode CDP response body")?
-                    } else {
-                        body_str.as_bytes().to_vec()
-                    };
 
                     let size_bytes = bytes.len() as u64;
                     if size_bytes == 0 {
@@ -887,7 +1128,14 @@ impl ChromiumCdpDriver {
             };
 
         let (exported_cookies, exported_domain, exported_user_agent) = self
-            .export_context_session(shard, browser_context_id, &final_url, &req.source_url)
+            .export_context_session(
+                shard,
+                browser_context_id,
+                &final_url,
+                &req.source_url,
+                &req.profile,
+                proxy_sig,
+            )
             .await;
 
         Ok(DriverStagedDownload {
@@ -909,10 +1157,12 @@ impl ChromiumCdpDriver {
         browser_context_id: &str,
         final_url: &str,
         source_url: &str,
+        profile: &str,
+        proxy_sig: &ProxyBindingSignature,
     ) -> (Option<ChipsCookieJar>, Option<String>, Option<String>) {
         let client = &shard.client;
 
-        let exported_cookies = match client
+        let raw_cookies = match client
             .send_with_timeout(
                 "Storage.getCookies",
                 json!({ "browserContextId": browser_context_id }),
@@ -924,10 +1174,17 @@ impl ChromiumCdpDriver {
             Ok(val) => val
                 .get("cookies")
                 .and_then(Value::as_array)
-                .map(|arr| ChipsCookieJar::from_cdp_cookies(arr))
-                .filter(|jar| jar.cookie_count() > 0),
-            Err(_) => None,
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
         };
+
+        if !raw_cookies.is_empty() {
+            self.save_profile_cookies(profile, proxy_sig, raw_cookies.clone());
+        }
+
+        let exported_cookies = Some(ChipsCookieJar::from_cdp_cookies(&raw_cookies))
+            .filter(|jar| jar.cookie_count() > 0);
 
         let exported_user_agent = match &shard.user_agent {
             Some(ua) => Some(ua.clone()),
@@ -948,8 +1205,10 @@ impl ChromiumCdpDriver {
         (exported_cookies, exported_domain, exported_user_agent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_navigation_or_download(
         &self,
+        client: &CdpPipeClient,
         events_rx: &mut broadcast::Receiver<CdpEvent>,
         session_id: &str,
         target_id: &str,
@@ -957,32 +1216,33 @@ impl ChromiumCdpDriver {
         nav_aborted: bool,
         req: &DriverDownloadRequest,
     ) -> Result<NavigationResult> {
-        let mut known_frames: HashSet<String> = HashSet::new();
-        known_frames.insert(target_id.to_string());
-        known_frames.insert(main_frame_id.to_string());
+        let detector = ChallengeDetector::from_profile(&req.challenge_profile)
+            .unwrap_or_else(|_| ChallengeDetector::default_neutral());
 
-        let mut main_request_id: Option<String> = None;
-        let mut main_response_received = false;
-        let mut main_loading_finished = false;
-        let mut page_loaded = false;
-        let mut response_content_type: Option<String> = None;
-        let mut response_disposition_filename: Option<String> = None;
-        let mut response_status: Option<u16> = None;
-        let mut final_url = req.source_url.clone();
-
-        let mut active_download_guid: Option<String> = None;
-        let mut suggested_filename: Option<String> = None;
-        let mut download_url: Option<String> = None;
-
-        let mut deadline = tokio::time::Instant::now()
-            + if nav_aborted {
-                self.config.navigation_timeout.min(ABORTED_DOWNLOAD_GRACE)
-            } else {
-                self.config.navigation_timeout
-            };
+        let mut state = NavWaitState::new(
+            target_id,
+            main_frame_id,
+            &req.source_url,
+            nav_aborted,
+            self.config.navigation_timeout,
+            self.config.download_timeout,
+            self.config.challenge_timeout,
+        );
 
         loop {
-            let sleep_until_deadline = tokio::time::sleep_until(deadline);
+            if let Some(req_id) = state.ready_to_inspect() {
+                if let Some(result) = self
+                    .inspect_main_document(
+                        client, events_rx, session_id, req_id, &detector, req, &mut state,
+                    )
+                    .await?
+                {
+                    return Ok(result);
+                }
+                continue;
+            }
+
+            let sleep_until_deadline = tokio::time::sleep_until(state.deadline);
             tokio::pin!(sleep_until_deadline);
 
             let event = tokio::select! {
@@ -990,33 +1250,24 @@ impl ChromiumCdpDriver {
                     bail!("download '{}' cancelled", req.job_id);
                 }
                 _ = &mut sleep_until_deadline => {
-                    if page_loaded && main_response_received && let Some(request_id) = main_request_id {
-                        return Ok(NavigationResult::InlineDocument {
-                            request_id,
-                            content_type: response_content_type,
-                            content_disposition_filename: response_disposition_filename,
-                            final_url,
-                            status: response_status,
-                        });
+                    if let Some(req_id) = state.ready_on_deadline() {
+                        if let Some(result) = self
+                            .inspect_main_document(
+                                client,
+                                events_rx,
+                                session_id,
+                                req_id,
+                                &detector,
+                                req,
+                                &mut state,
+                            )
+                            .await?
+                        {
+                            return Ok(result);
+                        }
+                        continue;
                     }
-                    if active_download_guid.is_some() {
-                        bail!(
-                            "browser download timed out after {:?} for '{}'",
-                            self.config.download_timeout,
-                            req.source_url
-                        );
-                    }
-                    if nav_aborted {
-                        bail!(
-                            "navigation aborted (net::ERR_ABORTED) without triggering a download for '{}'",
-                            req.source_url
-                        );
-                    }
-                    bail!(
-                        "navigation timed out after {:?} for '{}'",
-                        self.config.navigation_timeout,
-                        req.source_url
-                    );
+                    return Err(state.timeout_error(&req.source_url));
                 }
                 recv = events_rx.recv() => {
                     match recv {
@@ -1029,282 +1280,679 @@ impl ChromiumCdpDriver {
                 }
             };
 
-            let is_our_session = event.session_id.as_deref() == Some(session_id);
-            let is_browser_event = event.session_id.is_none();
+            if let Some(result) = state.apply_event(event, session_id, req)? {
+                return Ok(result);
+            }
+        }
+    }
 
-            if is_browser_event || is_our_session {
-                match event.method.as_str() {
-                    "Browser.downloadWillBegin" => {
-                        let ev_frame = event
-                            .params
-                            .get("frameId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let frame_matches = !ev_frame.is_empty() && known_frames.contains(ev_frame);
-                        let url_matches = event
-                            .params
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .is_some_and(|u| u == req.source_url || u == final_url);
+    #[allow(clippy::too_many_arguments)]
+    async fn inspect_main_document(
+        &self,
+        client: &CdpPipeClient,
+        events_rx: &mut broadcast::Receiver<CdpEvent>,
+        session_id: &str,
+        req_id: String,
+        detector: &ChallengeDetector,
+        req: &DriverDownloadRequest,
+        state: &mut NavWaitState,
+    ) -> Result<Option<NavigationResult>> {
+        let body_res = client
+            .send_with_timeout(
+                "Network.getResponseBody",
+                json!({ "requestId": req_id }),
+                Some(session_id),
+                self.config.download_timeout,
+            )
+            .await;
 
-                        if active_download_guid.is_none()
-                            && (frame_matches || (ev_frame.is_empty() && url_matches))
-                            && let Some(guid) = event
-                                .params
-                                .get("guid")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                        {
-                            active_download_guid = Some(guid.to_string());
-                            suggested_filename = event
-                                .params
-                                .get("suggestedFilename")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned);
-                            download_url = event
-                                .params
-                                .get("url")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned);
-                            deadline = tokio::time::Instant::now() + self.config.download_timeout;
-                        }
-                        continue;
-                    }
-                    "Browser.downloadProgress" => {
-                        let Some(expected_guid) = active_download_guid.as_deref() else {
-                            continue;
-                        };
-                        let ev_guid = event
+        // Drain any events that arrived while awaiting Network.getResponseBody (e.g. fast redirect).
+        while let Ok(ev) = events_rx.try_recv() {
+            if let Some(res) = state.apply_event(ev, session_id, req)? {
+                return Ok(Some(res));
+            }
+        }
+
+        if state.main_request_id.as_deref() != Some(req_id.as_str())
+            || state.active_download_guid.is_some()
+            || !state.page_loaded
+        {
+            return Ok(None);
+        }
+
+        let body_val = match body_res {
+            Ok(val) => val,
+            Err(err) => {
+                if let Some(code) = state.response_status
+                    && code >= 400
+                {
+                    return Err(DriverDownloadError::HttpStatus(code).into());
+                }
+                return Err(err).context("Network.getResponseBody failed");
+            }
+        };
+
+        let bytes = decode_cdp_response_body(&body_val)?;
+        let prefix_len = bytes.len().min(detector.body_prefix_bytes());
+        let verdict = detector.classify(&ChallengeInput {
+            prefix: &bytes[..prefix_len],
+            status: state.response_status,
+            headers: &state.response_headers,
+            content_type: state.response_content_type.as_deref(),
+            allow_html: req.allow_html,
+            cookies: None,
+        });
+
+        match verdict {
+            Verdict::ChallengeRequired => {
+                state.challenge_hops += 1;
+                if state.challenge_hops > MAX_CHALLENGE_HOPS {
+                    return Err(DriverDownloadError::ChallengeBlocked.into());
+                }
+                state.inspected_request_id = Some(req_id);
+                state.last_verdict = Some(Verdict::ChallengeRequired);
+                let now = tokio::time::Instant::now();
+                let ch_dl = *state
+                    .challenge_deadline
+                    .get_or_insert_with(|| now + self.config.challenge_timeout);
+                state.deadline = ch_dl;
+                Ok(None)
+            }
+            _ if state.response_status.is_some_and(|code| code >= 400) => {
+                let code = state.response_status.unwrap_or(500);
+                Err(DriverDownloadError::HttpStatus(code).into())
+            }
+            Verdict::UnexpectedHtml => {
+                state.challenge_hops += 1;
+                if state.challenge_hops > MAX_CHALLENGE_HOPS {
+                    return Err(DriverDownloadError::UnexpectedHtml.into());
+                }
+                state.inspected_request_id = Some(req_id);
+                state.last_verdict = Some(Verdict::UnexpectedHtml);
+                state.deadline = tokio::time::Instant::now() + UNEXPECTED_HTML_REDIRECT_GRACE;
+                Ok(None)
+            }
+            Verdict::UpstreamErrorPage => Err(DriverDownloadError::UpstreamErrorPage.into()),
+            Verdict::EmptyBody => Err(DriverDownloadError::EmptyBody.into()),
+            Verdict::Ok => Ok(Some(NavigationResult::InlineDocument {
+                bytes,
+                content_type: state.response_content_type.clone(),
+                content_disposition_filename: state.response_disposition_filename.clone(),
+                final_url: state.final_url.clone(),
+                status: state.response_status,
+            })),
+        }
+    }
+}
+
+struct NavWaitState {
+    target_id: String,
+    main_frame_id: String,
+    source_url: String,
+    nav_aborted: bool,
+    navigation_timeout: Duration,
+    download_timeout: Duration,
+    challenge_timeout: Duration,
+    nav_started_at: tokio::time::Instant,
+    known_frames: HashSet<String>,
+    main_request_id: Option<String>,
+    main_response_received: bool,
+    main_loading_finished: bool,
+    page_loaded: bool,
+    response_content_type: Option<String>,
+    response_disposition_filename: Option<String>,
+    response_status: Option<u16>,
+    response_headers: Vec<(String, String)>,
+    final_url: String,
+    active_download_guid: Option<String>,
+    suggested_filename: Option<String>,
+    download_url: Option<String>,
+    inspected_request_id: Option<String>,
+    last_verdict: Option<Verdict>,
+    challenge_hops: usize,
+    challenge_deadline: Option<tokio::time::Instant>,
+    deadline: tokio::time::Instant,
+}
+
+impl NavWaitState {
+    fn new(
+        target_id: &str,
+        main_frame_id: &str,
+        source_url: &str,
+        nav_aborted: bool,
+        navigation_timeout: Duration,
+        download_timeout: Duration,
+        challenge_timeout: Duration,
+    ) -> Self {
+        let mut known_frames = HashSet::new();
+        known_frames.insert(target_id.to_string());
+        known_frames.insert(main_frame_id.to_string());
+        let nav_started_at = tokio::time::Instant::now();
+        let deadline = nav_started_at
+            + if nav_aborted {
+                navigation_timeout.min(ABORTED_DOWNLOAD_GRACE)
+            } else {
+                navigation_timeout
+            };
+
+        Self {
+            target_id: target_id.to_string(),
+            main_frame_id: main_frame_id.to_string(),
+            source_url: source_url.to_string(),
+            nav_aborted,
+            navigation_timeout,
+            download_timeout,
+            challenge_timeout,
+            nav_started_at,
+            known_frames,
+            main_request_id: None,
+            main_response_received: false,
+            main_loading_finished: false,
+            page_loaded: false,
+            response_content_type: None,
+            response_disposition_filename: None,
+            response_status: None,
+            response_headers: Vec::new(),
+            final_url: source_url.to_string(),
+            active_download_guid: None,
+            suggested_filename: None,
+            download_url: None,
+            inspected_request_id: None,
+            last_verdict: None,
+            challenge_hops: 0,
+            challenge_deadline: None,
+            deadline,
+        }
+    }
+
+    fn ready_to_inspect(&self) -> Option<String> {
+        if self.main_response_received
+            && self.main_loading_finished
+            && self.page_loaded
+            && self.active_download_guid.is_none()
+            && self.inspected_request_id.as_deref() != self.main_request_id.as_deref()
+        {
+            self.main_request_id.clone()
+        } else {
+            None
+        }
+    }
+
+    fn ready_on_deadline(&self) -> Option<String> {
+        if self.page_loaded
+            && self.main_response_received
+            && self.active_download_guid.is_none()
+            && self.inspected_request_id.as_deref() != self.main_request_id.as_deref()
+        {
+            self.main_request_id.clone()
+        } else {
+            None
+        }
+    }
+
+    fn timeout_error(&self, source_url: &str) -> anyhow::Error {
+        if self.last_verdict == Some(Verdict::ChallengeRequired) {
+            return DriverDownloadError::ChallengeBlocked.into();
+        }
+        if self.last_verdict == Some(Verdict::UnexpectedHtml) {
+            return DriverDownloadError::UnexpectedHtml.into();
+        }
+        if self.active_download_guid.is_some() {
+            return anyhow!(
+                "browser download timed out after {:?} for '{}'",
+                self.download_timeout,
+                source_url
+            );
+        }
+        if self.nav_aborted {
+            return anyhow!(
+                "navigation aborted (net::ERR_ABORTED) without triggering a download for '{}'",
+                source_url
+            );
+        }
+        anyhow!(
+            "navigation timed out after {:?} for '{}'",
+            self.navigation_timeout,
+            source_url
+        )
+    }
+
+    fn apply_event(
+        &mut self,
+        event: CdpEvent,
+        session_id: &str,
+        req: &DriverDownloadRequest,
+    ) -> Result<Option<NavigationResult>> {
+        let is_our_session = event.session_id.as_deref() == Some(session_id);
+        let is_browser_event = event.session_id.is_none();
+
+        if is_browser_event || is_our_session {
+            match event.method.as_str() {
+                "Browser.downloadWillBegin" => {
+                    let ev_frame = event
+                        .params
+                        .get("frameId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let frame_matches =
+                        !ev_frame.is_empty() && self.known_frames.contains(ev_frame);
+                    let url_matches = event
+                        .params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u == self.source_url || u == self.final_url);
+
+                    if self.active_download_guid.is_none()
+                        && (frame_matches || (ev_frame.is_empty() && url_matches))
+                        && let Some(guid) = event
                             .params
                             .get("guid")
                             .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if ev_guid != expected_guid {
-                            continue;
-                        }
-
-                        if let Some(total) = event
-                            .params
-                            .get("totalBytes")
-                            .and_then(Value::as_f64)
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            && (total as u64) > req.max_bytes
-                        {
-                            return Err(DriverDownloadError::TooLarge {
-                                bytes: total as u64,
-                                max_bytes: req.max_bytes,
-                            }
-                            .into());
-                        }
-                        if let Some(received) = event
-                            .params
-                            .get("receivedBytes")
-                            .and_then(Value::as_f64)
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            && (received as u64) > req.max_bytes
-                        {
-                            return Err(DriverDownloadError::TooLarge {
-                                bytes: received as u64,
-                                max_bytes: req.max_bytes,
-                            }
-                            .into());
-                        }
-
-                        match event.params.get("state").and_then(Value::as_str) {
-                            Some("completed") => {
-                                return Ok(NavigationResult::FileDownload {
-                                    guid: expected_guid.to_string(),
-                                    suggested_filename,
-                                    content_type: response_content_type,
-                                    final_url: download_url.unwrap_or(final_url),
-                                });
-                            }
-                            Some("canceled") => {
-                                bail!(
-                                    "browser download '{}' was canceled for '{}'",
-                                    expected_guid,
-                                    req.source_url
-                                );
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-
-            if !is_our_session {
-                continue;
-            }
-
-            match event.method.as_str() {
-                "Page.frameAttached" => {
-                    if let Some(fid) = event.params.get("frameId").and_then(Value::as_str) {
-                        known_frames.insert(fid.to_string());
-                    }
-                }
-                "Network.requestWillBeSent" => {
-                    let frame_id = event
-                        .params
-                        .get("frameId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !frame_id.is_empty() {
-                        known_frames.insert(frame_id.to_string());
-                    }
-                    let resource_type = event
-                        .params
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let is_main_frame = frame_id == main_frame_id || frame_id == target_id;
-                    if (resource_type == "Document" && is_main_frame)
-                        || (main_request_id.is_none() && is_main_frame)
+                            .filter(|s| !s.is_empty())
                     {
-                        if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
-                        {
-                            main_request_id = Some(req_id.to_string());
-                            main_response_received = false;
-                            main_loading_finished = false;
-                            page_loaded = false;
-                        }
-                        if let Some(url) = event
+                        self.active_download_guid = Some(guid.to_string());
+                        self.suggested_filename = event
                             .params
-                            .get("request")
-                            .and_then(|r| r.get("url"))
+                            .get("suggestedFilename")
                             .and_then(Value::as_str)
-                        {
-                            final_url = url.to_string();
-                        }
-                    }
-                }
-                "Network.responseReceived" => {
-                    let req_id = event
-                        .params
-                        .get("requestId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let frame_id = event
-                        .params
-                        .get("frameId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let resource_type = event
-                        .params
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-
-                    let matches_main = main_request_id.as_deref() == Some(req_id)
-                        || (resource_type == "Document"
-                            && (frame_id == main_frame_id || frame_id == target_id));
-
-                    if matches_main {
-                        if !req_id.is_empty() {
-                            main_request_id = Some(req_id.to_string());
-                        }
-                        main_response_received = true;
-                        if let Some(resp) = event.params.get("response") {
-                            if let Some(url) = resp.get("url").and_then(Value::as_str) {
-                                final_url = url.to_string();
-                            }
-                            response_status = resp
-                                .get("status")
-                                .and_then(Value::as_u64)
-                                .and_then(|s| u16::try_from(s).ok());
-                            let headers = resp.get("headers");
-                            response_content_type = headers
-                                .and_then(|h| get_header_case_insensitive(h, "content-type"))
-                                .or_else(|| {
-                                    resp.get("mimeType")
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned)
-                                });
-                            response_disposition_filename = headers
-                                .and_then(|h| get_header_case_insensitive(h, "content-disposition"))
-                                .and_then(|cd| extract_filename_from_content_disposition(&cd));
-                        }
-                    }
-                }
-                "Network.loadingFinished" => {
-                    let req_id = event
-                        .params
-                        .get("requestId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if main_request_id.as_deref() == Some(req_id) {
-                        main_loading_finished = true;
-                        if page_loaded && main_response_received && active_download_guid.is_none() {
-                            return Ok(NavigationResult::InlineDocument {
-                                request_id: req_id.to_string(),
-                                content_type: response_content_type,
-                                content_disposition_filename: response_disposition_filename,
-                                final_url,
-                                status: response_status,
-                            });
-                        }
-                    }
-                }
-                "Network.loadingFailed" => {
-                    let req_id = event
-                        .params
-                        .get("requestId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if main_request_id.as_deref() == Some(req_id) {
-                        let canceled = event
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        self.download_url = event
                             .params
-                            .get("canceled")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let err_text = event
-                            .params
-                            .get("errorText")
+                            .get("url")
                             .and_then(Value::as_str)
-                            .unwrap_or("unknown network error");
-                        if canceled {
-                            if active_download_guid.is_none() {
-                                let grace_deadline =
-                                    tokio::time::Instant::now() + ABORTED_DOWNLOAD_GRACE;
-                                if grace_deadline < deadline {
-                                    deadline = grace_deadline;
-                                }
-                            }
-                        } else if active_download_guid.is_none() {
-                            bail!("network loading failed for '{}': {}", final_url, err_text);
-                        }
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        self.deadline = tokio::time::Instant::now() + self.download_timeout;
                     }
+                    return Ok(None);
                 }
-                "Page.loadEventFired" => {
-                    page_loaded = true;
-                    if main_response_received
-                        && main_loading_finished
-                        && active_download_guid.is_none()
-                        && let Some(request_id) = main_request_id
+                "Browser.downloadProgress" => {
+                    let Some(expected_guid) = self.active_download_guid.as_deref() else {
+                        return Ok(None);
+                    };
+                    let ev_guid = event
+                        .params
+                        .get("guid")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if ev_guid != expected_guid {
+                        return Ok(None);
+                    }
+
+                    if let Some(total) = event
+                        .params
+                        .get("totalBytes")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        && (total as u64) > req.max_bytes
                     {
-                        return Ok(NavigationResult::InlineDocument {
-                            request_id,
-                            content_type: response_content_type,
-                            content_disposition_filename: response_disposition_filename,
-                            final_url,
-                            status: response_status,
-                        });
-                    }
-                    if main_response_received && active_download_guid.is_none() {
-                        let short_deadline =
-                            tokio::time::Instant::now() + Duration::from_millis(500);
-                        if short_deadline < deadline {
-                            deadline = short_deadline;
+                        return Err(DriverDownloadError::TooLarge {
+                            bytes: total as u64,
+                            max_bytes: req.max_bytes,
                         }
+                        .into());
                     }
+                    if let Some(received) = event
+                        .params
+                        .get("receivedBytes")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        && (received as u64) > req.max_bytes
+                    {
+                        return Err(DriverDownloadError::TooLarge {
+                            bytes: received as u64,
+                            max_bytes: req.max_bytes,
+                        }
+                        .into());
+                    }
+
+                    match event.params.get("state").and_then(Value::as_str) {
+                        Some("completed") => {
+                            return Ok(Some(NavigationResult::FileDownload {
+                                guid: expected_guid.to_string(),
+                                suggested_filename: self.suggested_filename.clone(),
+                                content_type: self.response_content_type.clone(),
+                                final_url: self
+                                    .download_url
+                                    .clone()
+                                    .unwrap_or_else(|| self.final_url.clone()),
+                            }));
+                        }
+                        Some("canceled") => {
+                            bail!(
+                                "browser download '{}' was canceled for '{}'",
+                                expected_guid,
+                                self.source_url
+                            );
+                        }
+                        _ => {}
+                    }
+                    return Ok(None);
                 }
                 _ => {}
             }
         }
+
+        if !is_our_session {
+            return Ok(None);
+        }
+
+        match event.method.as_str() {
+            "Page.frameAttached" => {
+                if let Some(fid) = event.params.get("frameId").and_then(Value::as_str) {
+                    self.known_frames.insert(fid.to_string());
+                }
+            }
+            "Network.requestWillBeSent" => {
+                let frame_id = event
+                    .params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !frame_id.is_empty() {
+                    self.known_frames.insert(frame_id.to_string());
+                }
+                let resource_type = event
+                    .params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_main_frame = frame_id == self.main_frame_id || frame_id == self.target_id;
+                if (resource_type == "Document" && is_main_frame)
+                    || (self.main_request_id.is_none() && is_main_frame)
+                {
+                    if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str) {
+                        self.main_request_id = Some(req_id.to_string());
+                        self.main_response_received = false;
+                        self.main_loading_finished = false;
+                        self.page_loaded = false;
+                        self.inspected_request_id = None;
+                        self.last_verdict = None;
+                        self.response_content_type = None;
+                        self.response_disposition_filename = None;
+                        self.response_status = None;
+                        self.response_headers.clear();
+                    }
+                    if let Some(url) = event
+                        .params
+                        .get("request")
+                        .and_then(|r| r.get("url"))
+                        .and_then(Value::as_str)
+                    {
+                        self.final_url = url.to_string();
+                    }
+                    let now = tokio::time::Instant::now();
+                    let cap = self.nav_started_at
+                        + self.navigation_timeout
+                        + self.challenge_timeout
+                        + Duration::from_secs(15);
+                    let next_dl = match self.challenge_deadline {
+                        Some(ch_dl) => ch_dl.max(now + Duration::from_secs(10)),
+                        None => now + self.navigation_timeout,
+                    };
+                    if self.active_download_guid.is_none() {
+                        self.deadline = next_dl.min(cap);
+                    }
+                }
+            }
+            "Network.responseReceived" => {
+                let req_id = event
+                    .params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let frame_id = event
+                    .params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let resource_type = event
+                    .params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+
+                let matches_main = self.main_request_id.as_deref() == Some(req_id)
+                    || (resource_type == "Document"
+                        && (frame_id == self.main_frame_id || frame_id == self.target_id));
+
+                if matches_main {
+                    if !req_id.is_empty() {
+                        self.main_request_id = Some(req_id.to_string());
+                    }
+                    self.main_response_received = true;
+                    if let Some(resp) = event.params.get("response") {
+                        if let Some(url) = resp.get("url").and_then(Value::as_str) {
+                            self.final_url = url.to_string();
+                        }
+                        self.response_status = resp
+                            .get("status")
+                            .and_then(Value::as_u64)
+                            .and_then(|s| u16::try_from(s).ok());
+                        let headers = resp.get("headers");
+                        self.response_headers =
+                            headers.map(headers_value_to_pairs).unwrap_or_default();
+                        self.response_content_type = headers
+                            .and_then(|h| get_header_case_insensitive(h, "content-type"))
+                            .or_else(|| {
+                                resp.get("mimeType")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            });
+                        self.response_disposition_filename = headers
+                            .and_then(|h| get_header_case_insensitive(h, "content-disposition"))
+                            .and_then(|cd| extract_filename_from_content_disposition(&cd));
+                    }
+                }
+            }
+            "Network.loadingFinished" => {
+                let req_id = event
+                    .params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if self.main_request_id.as_deref() == Some(req_id) {
+                    self.main_loading_finished = true;
+                }
+            }
+            "Network.loadingFailed" => {
+                let req_id = event
+                    .params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if self.main_request_id.as_deref() == Some(req_id) {
+                    let canceled = event
+                        .params
+                        .get("canceled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let err_text = event
+                        .params
+                        .get("errorText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown network error");
+                    if canceled {
+                        if self.active_download_guid.is_none()
+                            && self.inspected_request_id.as_deref() != Some(req_id)
+                        {
+                            let grace_deadline =
+                                tokio::time::Instant::now() + ABORTED_DOWNLOAD_GRACE;
+                            if grace_deadline < self.deadline {
+                                self.deadline = grace_deadline;
+                            }
+                        }
+                    } else if self.active_download_guid.is_none() {
+                        bail!(
+                            "network loading failed for '{}': {}",
+                            self.final_url,
+                            err_text
+                        );
+                    }
+                }
+            }
+            "Page.loadEventFired" => {
+                self.page_loaded = true;
+                if self.main_response_received
+                    && !self.main_loading_finished
+                    && self.active_download_guid.is_none()
+                    && self.inspected_request_id.as_deref() != self.main_request_id.as_deref()
+                {
+                    let short_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    if short_deadline < self.deadline {
+                        self.deadline = short_deadline;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
     }
+}
+
+fn decode_cdp_response_body(body_res: &Value) -> Result<Vec<u8>> {
+    let body_str = body_res
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Network.getResponseBody missing 'body' field"))?;
+    let base64_encoded = body_res
+        .get("base64Encoded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if base64_encoded {
+        BASE64_STANDARD
+            .decode(body_str.as_bytes())
+            .context("failed to base64-decode CDP response body")
+    } else {
+        Ok(body_str.as_bytes().to_vec())
+    }
+}
+
+fn headers_value_to_pairs(headers: &Value) -> Vec<(String, String)> {
+    let Some(obj) = headers.as_object() else {
+        return Vec::new();
+    };
+    obj.iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect()
+}
+
+async fn extract_http_error_status(
+    events_rx: &mut broadcast::Receiver<CdpEvent>,
+    session_id: &str,
+    target_id: &str,
+    main_frame_id: &str,
+) -> Option<u16> {
+    let scan_event = |event: &CdpEvent| -> Option<u16> {
+        if event.session_id.as_deref() != Some(session_id)
+            || event.method != "Network.responseReceived"
+        {
+            return None;
+        }
+        let frame_id = event
+            .params
+            .get("frameId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let resource_type = event
+            .params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if resource_type != "Document" && frame_id != main_frame_id && frame_id != target_id {
+            return None;
+        }
+        event
+            .params
+            .get("response")
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|&code| code >= 400)
+    };
+
+    let mut matched = None;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let Some(code) = scan_event(&ev) {
+            matched = Some(code);
+        }
+    }
+    if matched.is_some() {
+        return matched;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    while let Ok(Ok(ev)) = tokio::time::timeout_at(deadline, events_rx.recv()).await {
+        if let Some(code) = scan_event(&ev) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn sanitize_cdp_cookies_for_set(raw_cookies: &[Value], now_unix_secs: f64) -> Vec<Value> {
+    let mut out = Vec::with_capacity(raw_cookies.len());
+    for item in raw_cookies {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(domain) = obj
+            .get("domain")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let value = obj.get("value").and_then(Value::as_str).unwrap_or("");
+        let path = obj.get("path").and_then(Value::as_str).unwrap_or("/");
+        let secure = obj.get("secure").and_then(Value::as_bool).unwrap_or(false);
+        let http_only = obj
+            .get("httpOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_session = obj.get("session").and_then(Value::as_bool).unwrap_or(false);
+        let expires = obj
+            .get("expires")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        if !is_session
+            && let Some(exp) = expires
+            && exp <= now_unix_secs
+        {
+            continue;
+        }
+
+        let mut param = serde_json::Map::new();
+        param.insert("name".to_string(), Value::String(name.to_string()));
+        param.insert("value".to_string(), Value::String(value.to_string()));
+        param.insert("domain".to_string(), Value::String(domain.to_string()));
+        param.insert("path".to_string(), Value::String(path.to_string()));
+        param.insert("secure".to_string(), Value::Bool(secure));
+        param.insert("httpOnly".to_string(), Value::Bool(http_only));
+        if !is_session && let Some(exp) = expires {
+            param.insert("expires".to_string(), Value::from(exp));
+        }
+        if let Some(same_site) = obj.get("sameSite").and_then(Value::as_str) {
+            param.insert("sameSite".to_string(), Value::String(same_site.to_string()));
+        }
+        if let Some(pk) = obj.get("partitionKey")
+            && pk.is_object()
+        {
+            param.insert("partitionKey".to_string(), pk.clone());
+        }
+        out.push(Value::Object(param));
+    }
+    out
 }
 
 impl BrowserDriver for ChromiumCdpDriver {
@@ -1445,6 +2093,7 @@ impl BrowserDriver for ChromiumCdpDriver {
             let shard_stopped = if !any_remaining_started {
                 self.shutdown_shard().await
             } else {
+                self.invalidate_profile_context(profile, true).await;
                 false
             };
 
@@ -1523,60 +2172,76 @@ impl BrowserDriver for ChromiumCdpDriver {
     ) -> BoxFuture<'a, Result<ProxyApplyOutcome>> {
         Box::pin(async move {
             let normalized = mode.trim().to_ascii_lowercase();
-            let mut map = self.profiles.write().unwrap_or_else(|e| e.into_inner());
-            let entry = map.entry(profile.to_string()).or_default();
-            entry.generation = Some(generation.to_string());
+            let (outcome, should_invalidate) = {
+                let mut map = self.profiles.write().unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(profile.to_string()).or_default();
+                let prev_mode = entry.mode.clone();
+                let prev_port = entry.local_proxy_port;
+                let prev_gen = entry.generation.clone();
+                entry.generation = Some(generation.to_string());
 
-            match normalized.as_str() {
-                "blocked" => {
-                    entry.mode = "blocked".to_string();
-                    entry.local_proxy_port = None;
-                    entry.last_error = None;
-                    Ok(ProxyApplyOutcome::AppliedImmediately {
-                        apply_status: "blocked".to_string(),
-                        apply_error: None,
-                    })
-                }
-                "proxy" => {
-                    if let Some(port) = local_proxy_port {
-                        entry.mode = "proxy".to_string();
-                        entry.local_proxy_port = Some(port);
+                let outcome = match normalized.as_str() {
+                    "blocked" => {
+                        entry.mode = "blocked".to_string();
+                        entry.local_proxy_port = None;
                         entry.last_error = None;
-                        Ok(ProxyApplyOutcome::AppliedImmediately {
+                        ProxyApplyOutcome::AppliedImmediately {
+                            apply_status: "blocked".to_string(),
+                            apply_error: None,
+                        }
+                    }
+                    "proxy" => {
+                        if let Some(port) = local_proxy_port {
+                            entry.mode = "proxy".to_string();
+                            entry.local_proxy_port = Some(port);
+                            entry.last_error = None;
+                            ProxyApplyOutcome::AppliedImmediately {
+                                apply_status: "applied".to_string(),
+                                apply_error: None,
+                            }
+                        } else {
+                            let err = "missing local loopback proxy port".to_string();
+                            entry.mode = "proxy".to_string();
+                            entry.local_proxy_port = None;
+                            entry.last_error = Some(err.clone());
+                            ProxyApplyOutcome::AppliedImmediately {
+                                apply_status: "apply_failed".to_string(),
+                                apply_error: Some(err),
+                            }
+                        }
+                    }
+                    "direct" => {
+                        entry.mode = "direct".to_string();
+                        entry.local_proxy_port = None;
+                        entry.last_error = None;
+                        ProxyApplyOutcome::AppliedImmediately {
                             apply_status: "applied".to_string(),
                             apply_error: None,
-                        })
-                    } else {
-                        let err = "missing local loopback proxy port".to_string();
-                        entry.mode = "proxy".to_string();
+                        }
+                    }
+                    _ => {
+                        let err = format!("unsupported proxy mode '{mode}'");
+                        entry.mode = normalized;
                         entry.local_proxy_port = None;
                         entry.last_error = Some(err.clone());
-                        Ok(ProxyApplyOutcome::AppliedImmediately {
+                        ProxyApplyOutcome::AppliedImmediately {
                             apply_status: "apply_failed".to_string(),
                             apply_error: Some(err),
-                        })
+                        }
                     }
-                }
-                "direct" => {
-                    entry.mode = "direct".to_string();
-                    entry.local_proxy_port = None;
-                    entry.last_error = None;
-                    Ok(ProxyApplyOutcome::AppliedImmediately {
-                        apply_status: "applied".to_string(),
-                        apply_error: None,
-                    })
-                }
-                _ => {
-                    let err = format!("unsupported proxy mode '{mode}'");
-                    entry.mode = normalized;
-                    entry.local_proxy_port = None;
-                    entry.last_error = Some(err.clone());
-                    Ok(ProxyApplyOutcome::AppliedImmediately {
-                        apply_status: "apply_failed".to_string(),
-                        apply_error: Some(err),
-                    })
-                }
+                };
+                let changed = entry.mode == "blocked"
+                    || prev_mode != entry.mode
+                    || prev_port != entry.local_proxy_port
+                    || prev_gen != entry.generation;
+                (outcome, changed)
+            };
+
+            if should_invalidate {
+                self.invalidate_profile_context(profile, true).await;
             }
+
+            Ok(outcome)
         })
     }
 
@@ -1886,6 +2551,7 @@ fn extract_host_from_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ChallengeProfile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
@@ -1947,6 +2613,7 @@ mod tests {
             max_tasks_per_shard: 10,
             navigation_timeout: Duration::from_secs(15),
             download_timeout: Duration::from_secs(30),
+            challenge_timeout: Duration::from_secs(15),
             shard_root_dir: tmp.path().join("shards"),
         });
 
@@ -2007,6 +2674,7 @@ mod tests {
             expected_filename: None,
             max_bytes: 1024,
             allow_html: false,
+            challenge_profile: ChallengeProfile::default(),
             proxy_mode: "blocked".to_string(),
             local_proxy_port: None,
             proxy_generation: Some("gen-1".to_string()),
@@ -2024,6 +2692,7 @@ mod tests {
             expected_filename: None,
             max_bytes: 1024,
             allow_html: false,
+            challenge_profile: ChallengeProfile::default(),
             proxy_mode: "proxy".to_string(),
             local_proxy_port: None,
             proxy_generation: Some("gen-2".to_string()),
@@ -2142,6 +2811,7 @@ mod tests {
             max_tasks_per_shard: 50,
             navigation_timeout: Duration::from_secs(30),
             download_timeout: Duration::from_secs(60),
+            challenge_timeout: Duration::from_secs(30),
             shard_root_dir: tmp.path().join("shards"),
         });
 
@@ -2155,6 +2825,7 @@ mod tests {
                 expected_filename: Some("listing.csv".to_string()),
                 max_bytes: 1024 * 1024,
                 allow_html: false,
+                challenge_profile: ChallengeProfile::default(),
                 proxy_mode: "direct".to_string(),
                 local_proxy_port: None,
                 proxy_generation: None,
@@ -2190,6 +2861,7 @@ mod tests {
                 expected_filename: Some("listing.csv".to_string()),
                 max_bytes: 1024 * 1024,
                 allow_html: false,
+                challenge_profile: ChallengeProfile::default(),
                 proxy_mode: "direct".to_string(),
                 local_proxy_port: None,
                 proxy_generation: None,
@@ -2214,6 +2886,7 @@ mod tests {
                 expected_filename: None,
                 max_bytes: 1024 * 1024,
                 allow_html: false,
+                challenge_profile: ChallengeProfile::default(),
                 proxy_mode: "direct".to_string(),
                 local_proxy_port: None,
                 proxy_generation: None,
@@ -2240,6 +2913,7 @@ mod tests {
                 expected_filename: None,
                 max_bytes: 100,
                 allow_html: false,
+                challenge_profile: ChallengeProfile::default(),
                 proxy_mode: "direct".to_string(),
                 local_proxy_port: None,
                 proxy_generation: None,
@@ -2269,6 +2943,432 @@ mod tests {
         let stopped = driver.stop_profile(&db_path, "test-prof").await.unwrap();
         assert_eq!(stopped["status"], "stopped");
         assert_eq!(stopped["shard_stopped"], true);
+
+        driver.shutdown().await;
+        server_cancel.cancel();
+        let _ = server_handle.await;
+    }
+
+    #[test]
+    fn sanitize_cdp_cookies_for_set_filters_expired_and_preserves_session_cookies() {
+        let raw = vec![
+            json!({
+                "name": "session_tok",
+                "value": "s1",
+                "domain": ".example.test",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+                "session": true,
+                "expires": -1
+            }),
+            json!({
+                "name": "expired_tok",
+                "value": "old",
+                "domain": ".example.test",
+                "path": "/",
+                "secure": true,
+                "httpOnly": false,
+                "session": false,
+                "expires": 1000.0
+            }),
+            json!({
+                "name": "fresh_tok",
+                "value": "v2",
+                "domain": ".example.test",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+                "session": false,
+                "expires": 2000.0,
+                "sameSite": "Lax",
+                "partitionKey": {
+                    "topLevelSite": "https://example.test",
+                    "hasCrossSiteAncestor": false
+                }
+            }),
+        ];
+
+        let sanitized = sanitize_cdp_cookies_for_set(&raw, 1500.0);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0]["name"], "session_tok");
+        assert!(sanitized[0].get("expires").is_none());
+        assert_eq!(sanitized[1]["name"], "fresh_tok");
+        assert_eq!(sanitized[1]["expires"], 2000.0);
+        assert_eq!(sanitized[1]["sameSite"], "Lax");
+        assert!(sanitized[1]["partitionKey"].is_object());
+    }
+
+    #[tokio::test]
+    async fn persistent_context_restores_cookies_and_waits_for_js_challenge_resolution() {
+        let Some(binary) = resolve_chromium_binary(None).filter(|p| p.is_file()) else {
+            return;
+        };
+
+        let protected_csv = b"id,amount\n1,4200.50\n";
+        let protected_bin: Vec<u8> = (0u8..=255u8).cycle().take(2048).collect();
+        let expected_csv_sha = hex::encode(Sha256::digest(protected_csv));
+        let expected_bin_sha = hex::encode(Sha256::digest(&protected_bin));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_cancel = CancellationToken::new();
+        let server_cancel_task = server_cancel.clone();
+        let bin_srv = protected_bin.clone();
+
+        let server_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = server_cancel_task.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else {
+                            break;
+                        };
+                        let dl_bin = bin_srv.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let Ok(n) = stream.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            let req_text = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_text
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let has_solved_cookie = req_text.lines().any(|line| {
+                                line.split_once(':').is_some_and(|(k, v)| {
+                                    k.eq_ignore_ascii_case("cookie")
+                                        && v.contains("gate_auth=solved_ok")
+                                })
+                            });
+
+                            match path {
+                                "/protected-csv" if has_solved_cookie => {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\n\
+                                         Content-Type: text/csv; charset=utf-8\r\n\
+                                         Content-Length: {}\r\n\
+                                         Connection: close\r\n\r\n",
+                                        protected_csv.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.write_all(protected_csv).await;
+                                }
+                                "/protected-download" if has_solved_cookie => {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\n\
+                                         Content-Disposition: attachment; filename=\"estimate.bin\"\r\n\
+                                         Content-Type: application/octet-stream\r\n\
+                                         Content-Length: {}\r\n\
+                                         Connection: close\r\n\r\n",
+                                        dl_bin.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.write_all(&dl_bin).await;
+                                }
+                                "/protected-csv" | "/protected-download" => {
+                                    // Takes 900ms (> old 500ms loadEventFired timeout) before solving & redirecting.
+                                    let html = format!(
+                                        "<!doctype html><html><body>\
+                                         <div id=\"challenge_gate\">Verifying browser...</div>\
+                                         <script>\
+                                         setTimeout(function() {{\
+                                             document.cookie = 'gate_auth=solved_ok; Path=/';\
+                                             window.location.replace('{path}');\
+                                         }}, 900);\
+                                         </script></body></html>"
+                                    );
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\n\
+                                         Content-Type: text/html; charset=utf-8\r\n\
+                                         Content-Length: {}\r\n\
+                                         Connection: close\r\n\r\n",
+                                        html.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.write_all(html.as_bytes()).await;
+                                }
+                                "/stuck-challenge" => {
+                                    let html = "<!doctype html><html><body><div id=\"challenge_gate\">Blocked</div></body></html>";
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\n\
+                                         Content-Type: text/html; charset=utf-8\r\n\
+                                         Content-Length: {}\r\n\
+                                         Connection: close\r\n\r\n",
+                                        html.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.write_all(html.as_bytes()).await;
+                                }
+                                "/require-persisted-cookie" => {
+                                    if has_solved_cookie {
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\n\
+                                             Content-Type: text/csv\r\n\
+                                             Content-Length: {}\r\n\
+                                             Connection: close\r\n\r\n",
+                                            protected_csv.len()
+                                        );
+                                        let _ = stream.write_all(resp.as_bytes()).await;
+                                        let _ = stream.write_all(protected_csv).await;
+                                    } else {
+                                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                        let _ = stream.write_all(resp.as_bytes()).await;
+                                    }
+                                }
+                                _ => {
+                                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            }
+                            let _ = stream.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let challenge_profile = ChallengeProfile {
+            profile_key: "test_gate".to_string(),
+            challenge_markers: vec![crate::protocol::ChallengeMarker {
+                marker_type: "substring_ci".to_string(),
+                value: Some("id=\"challenge_gate\"".to_string()),
+                name: None,
+                values: None,
+            }],
+            ..Default::default()
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let staging_dir = tmp.path().join("staging");
+        // 0. On the same shard (max_tasks_per_shard=50), the profile keeps the exact same persistent BrowserContext.
+        let persistent_driver = ChromiumCdpDriver::new(ChromiumCdpConfig {
+            binary: Some(binary.clone()),
+            ca_pem_path: None,
+            max_concurrent_contexts: 2,
+            max_tasks_per_shard: 50,
+            navigation_timeout: Duration::from_secs(15),
+            download_timeout: Duration::from_secs(30),
+            challenge_timeout: Duration::from_secs(5),
+            shard_root_dir: tmp.path().join("shards-persistent"),
+        });
+        let first_same_shard = persistent_driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "same-shard-1".to_string(),
+                profile: "p_same".to_string(),
+                operation_kind: "fetch_text".to_string(),
+                source_url: format!("http://{addr}/protected-csv"),
+                referer_url: None,
+                expected_filename: None,
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile: challenge_profile.clone(),
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g1".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("same-shard challenge fetch succeeds");
+        assert!(matches!(first_same_shard, DriverDownloadOutcome::Staged(_)));
+        let ctx_id_1 = {
+            let map = persistent_driver.profile_contexts.lock().await;
+            map.get("p_same")
+                .map(|e| e.browser_context_id.clone())
+                .expect("persistent BrowserContext must remain registered")
+        };
+        let second_same_shard = persistent_driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "same-shard-2".to_string(),
+                profile: "p_same".to_string(),
+                operation_kind: "fetch_text".to_string(),
+                source_url: format!("http://{addr}/require-persisted-cookie"),
+                referer_url: None,
+                expected_filename: None,
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile: challenge_profile.clone(),
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g1".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("same-shard persisted BrowserContext must keep cookies");
+        assert!(matches!(
+            second_same_shard,
+            DriverDownloadOutcome::Staged(_)
+        ));
+        let ctx_id_2 = {
+            let map = persistent_driver.profile_contexts.lock().await;
+            map.get("p_same")
+                .map(|e| e.browser_context_id.clone())
+                .expect("persistent BrowserContext must remain registered")
+        };
+        assert_eq!(ctx_id_1, ctx_id_2);
+        persistent_driver.shutdown().await;
+
+        // Set max_tasks_per_shard=1 so the 2nd & 3rd tasks exercise shard rotation + Storage.setCookies!
+        let driver = ChromiumCdpDriver::new(ChromiumCdpConfig {
+            binary: Some(binary),
+            ca_pem_path: None,
+            max_concurrent_contexts: 2,
+            max_tasks_per_shard: 1,
+            navigation_timeout: Duration::from_secs(15),
+            download_timeout: Duration::from_secs(30),
+            challenge_timeout: Duration::from_secs(3),
+            shard_root_dir: tmp.path().join("shards"),
+        });
+
+        // 1. Solve JS challenge (900ms) -> redirects to /protected-csv and exports gate_auth cookie.
+        let out1 = driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "ch-csv".to_string(),
+                profile: "p01".to_string(),
+                operation_kind: "fetch_text".to_string(),
+                source_url: format!("http://{addr}/protected-csv"),
+                referer_url: None,
+                expected_filename: Some("data.csv".to_string()),
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile: challenge_profile.clone(),
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g1".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("JS challenge CSV fetch must succeed");
+        let DriverDownloadOutcome::Staged(staged1) = out1 else {
+            panic!("expected staged outcome");
+        };
+        assert_eq!(staged1.sha256, expected_csv_sha);
+        let jar1 = staged1.exported_cookies.expect("exported cookies");
+        assert!(
+            jar1.build_cookie_header("127.0.0.1", "/", false, None, 0)
+                .as_str()
+                .contains("gate_auth=solved_ok")
+        );
+
+        // 2. Across shard rotation (max_tasks_per_shard=1), /require-persisted-cookie receives gate_auth immediately!
+        let out2 = driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "persisted-cookie".to_string(),
+                profile: "p01".to_string(),
+                operation_kind: "fetch_text".to_string(),
+                source_url: format!("http://{addr}/require-persisted-cookie"),
+                referer_url: None,
+                expected_filename: None,
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile: challenge_profile.clone(),
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g1".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("persisted cookie across shard rotation must succeed");
+        let DriverDownloadOutcome::Staged(staged2) = out2 else {
+            panic!("expected staged outcome");
+        };
+        assert_eq!(staged2.sha256, expected_csv_sha);
+
+        // 3. Another profile (no cookie) hits JS challenge -> redirects to attachment download.
+        let out3 = driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "ch-dl".to_string(),
+                profile: "p02".to_string(),
+                operation_kind: "fetch_binary".to_string(),
+                source_url: format!("http://{addr}/protected-download"),
+                referer_url: None,
+                expected_filename: None,
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile: challenge_profile.clone(),
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g1".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("JS challenge redirect to attachment download must succeed");
+        let DriverDownloadOutcome::Staged(staged3) = out3 else {
+            panic!("expected staged outcome");
+        };
+        assert_eq!(staged3.transfer_mode, "browser_download");
+        assert_eq!(staged3.filename.as_deref(), Some("estimate.bin"));
+        assert_eq!(staged3.sha256, expected_bin_sha);
+
+        // 4. Proxy change invalidates saved cookies for p01, so /require-persisted-cookie gets 403!
+        driver
+            .apply_proxy_state("p01", "g2", "direct", None)
+            .await
+            .unwrap();
+        let after_proxy_change = driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "after-gen".to_string(),
+                profile: "p01".to_string(),
+                operation_kind: "fetch_text".to_string(),
+                source_url: format!("http://{addr}/require-persisted-cookie"),
+                referer_url: None,
+                expected_filename: None,
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile: challenge_profile.clone(),
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g2".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            after_proxy_change.downcast_ref::<DriverDownloadError>(),
+            Some(&DriverDownloadError::HttpStatus(403)),
+            "unexpected error for after_proxy_change: {after_proxy_change:#}"
+        );
+
+        // 5. Unresolved challenge times out cleanly with DriverDownloadError::ChallengeBlocked.
+        let stuck_err = driver
+            .execute_download(DriverDownloadRequest {
+                job_id: "stuck-ch".to_string(),
+                profile: "p02".to_string(),
+                operation_kind: "fetch_text".to_string(),
+                source_url: format!("http://{addr}/stuck-challenge"),
+                referer_url: None,
+                expected_filename: None,
+                max_bytes: 1024 * 1024,
+                allow_html: false,
+                challenge_profile,
+                proxy_mode: "direct".to_string(),
+                local_proxy_port: None,
+                proxy_generation: Some("g1".to_string()),
+                staging_dir: staging_dir.clone(),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stuck_err.downcast_ref::<DriverDownloadError>(),
+            Some(&DriverDownloadError::ChallengeBlocked)
+        );
+        assert_eq!(
+            DriverDownloadError::classify(&stuck_err),
+            ("challenge_blocked".to_string(), true)
+        );
 
         driver.shutdown().await;
         server_cancel.cancel();

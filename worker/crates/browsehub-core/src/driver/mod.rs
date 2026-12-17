@@ -7,6 +7,7 @@ pub mod chromium_cdp;
 pub mod yandex_mv3;
 
 use crate::env;
+use crate::protocol::ChallengeProfile;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,6 +110,7 @@ pub struct DriverDownloadRequest {
     pub expected_filename: Option<String>,
     pub max_bytes: u64,
     pub allow_html: bool,
+    pub challenge_profile: ChallengeProfile,
     pub proxy_mode: String,
     pub local_proxy_port: Option<u16>,
     pub proxy_generation: Option<String>,
@@ -148,6 +150,12 @@ pub enum DriverDownloadError {
     TooLarge { bytes: u64, max_bytes: u64 },
     #[error("source returned an empty body")]
     EmptyBody,
+    #[error("target blocked by challenge gate")]
+    ChallengeBlocked,
+    #[error("upstream returned an error page")]
+    UpstreamErrorPage,
+    #[error("target returned unexpected HTML payload")]
+    UnexpectedHtml,
 }
 
 impl DriverDownloadError {
@@ -157,6 +165,9 @@ impl DriverDownloadError {
             Self::HttpStatus(status) => format!("http_{status}"),
             Self::TooLarge { .. } => "payload_too_large".to_string(),
             Self::EmptyBody => "upstream_empty_body".to_string(),
+            Self::ChallengeBlocked => "challenge_blocked".to_string(),
+            Self::UpstreamErrorPage => "upstream_error_page".to_string(),
+            Self::UnexpectedHtml => "challenge_or_html_payload".to_string(),
         }
     }
 
@@ -164,7 +175,10 @@ impl DriverDownloadError {
         match self {
             Self::HttpStatus(status) => matches!(status, 403 | 408 | 429) || status >= 500,
             Self::TooLarge { .. } => false,
-            Self::EmptyBody => true,
+            Self::EmptyBody
+            | Self::ChallengeBlocked
+            | Self::UpstreamErrorPage
+            | Self::UnexpectedHtml => true,
         }
     }
 
@@ -317,6 +331,21 @@ mod tests {
                 false,
             ),
             (DriverDownloadError::EmptyBody, "upstream_empty_body", true),
+            (
+                DriverDownloadError::ChallengeBlocked,
+                "challenge_blocked",
+                true,
+            ),
+            (
+                DriverDownloadError::UpstreamErrorPage,
+                "upstream_error_page",
+                true,
+            ),
+            (
+                DriverDownloadError::UnexpectedHtml,
+                "challenge_or_html_payload",
+                true,
+            ),
         ];
         for (failure, code, retryable) in cases {
             let wrapped = anyhow::Error::from(failure).context("while downloading");
