@@ -9,6 +9,19 @@ use BrowseHub\Infrastructure\Challenges\ConfigChallengeProfileProvider;
 use BrowseHub\Infrastructure\Challenges\DefaultHtmlGuardValidator;
 use Packman\Config\Exceptions\InvalidConfiguration;
 
+it('preserves the empty-body retry budget on the worker wire including zero', function (): void {
+    $validator = new ChallengeProfileValidator;
+    foreach ([[], ['max_empty_body_retries' => 0], ['max_empty_body_retries' => 10]] as $raw) {
+        $profile = $validator->validate(ChallengeProfile::fromArray('portal', $raw));
+        expect($profile->toArray()['max_empty_body_retries'])->toBe($raw['max_empty_body_retries'] ?? 2);
+    }
+
+    foreach ([-1, 11] as $invalid) {
+        expect(fn () => $validator->validate(new ChallengeProfile(maxEmptyBodyRetries: $invalid)))
+            ->toThrow(InvalidArgumentException::class, 'max_empty_body_retries');
+    }
+});
+
 it('matches all cross-runtime challenge-vectors.json conformance cases identically to Rust and JS', function (): void {
     $vectorsPath = dirname(__DIR__, 4).'/worker/tests/fixtures/challenge-vectors.json';
     expect(is_file($vectorsPath))->toBeTrue();

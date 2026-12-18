@@ -349,6 +349,14 @@ pub(crate) fn sanitize_fail_detail(msg: &str) -> String {
     sanitize_error_text(&redacting)
 }
 
+fn next_sync_backoff(current: Duration, base: Duration, retry_after: Option<Duration>) -> Duration {
+    current
+        .saturating_mul(2)
+        .max(base)
+        .max(retry_after.unwrap_or_default())
+        .min(MAX_RETRY_AFTER)
+}
+
 fn parse_retry_after(res: &reqwest::Response) -> Option<Duration> {
     let raw = res
         .headers()
@@ -3768,13 +3776,7 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
                 let retry_after = sync_err
                     .downcast_ref::<SyncHttpError>()
                     .and_then(|e| e.retry_after);
-                let doubled = (current_backoff * 2)
-                    .max(base_interval)
-                    .min(MAX_RETRY_AFTER);
-                current_backoff = match retry_after {
-                    Some(ra) if ra > Duration::ZERO => doubled.max(ra).min(MAX_RETRY_AFTER),
-                    _ => doubled,
-                };
+                current_backoff = next_sync_backoff(current_backoff, base_interval, retry_after);
                 (current_backoff, false)
             }
         };
@@ -3837,6 +3839,25 @@ pub async fn run(opts: DaemonOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_backoff_respects_retry_after_without_shortening_or_exceeding_the_cap() {
+        let secs = Duration::from_secs;
+        let base = secs(2);
+        let mut delay = base;
+        for (hint, expected) in [
+            (None, 4),
+            (Some(12), 12),
+            (Some(1), 24),
+            (Some(0), 48),
+            (None, 60),
+        ] {
+            delay = next_sync_backoff(delay, base, hint.map(secs));
+            assert_eq!(delay, secs(expected));
+        }
+        assert_eq!(next_sync_backoff(base, base, Some(secs(3600))), secs(60));
+        assert_eq!(next_sync_backoff(Duration::ZERO, base, None), base);
+    }
 
     #[test]
     fn sanitize_upload_basename_strips_paths_and_rejects_internal_staging_names() {

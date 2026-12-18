@@ -78,7 +78,9 @@ jobs:
               - 'rector.php'
               - 'packman.json'
               - 'tests/coverage-floors.json'
+              - 'worker/tests/fixtures/**'
             rust:
+              - 'worker/.cargo/**'
               - 'worker/crates/**'
               - 'worker/tests/fixtures/**'
               - 'worker/Cargo.toml'
@@ -197,6 +199,10 @@ jobs:
         working-directory: browsehub
         run: composer audit --locked --abandoned=report
 
+      - name: PHP challenge and retry contracts (no database)
+        working-directory: browsehub
+        run: vendor/bin/pest --no-configuration --fail-on-empty-test-suite packages/core/tests/Unit/ChallengeProfileConformanceTest.php
+
       - name: Pint
         working-directory: browsehub
         run: composer lint:check
@@ -249,14 +255,14 @@ jobs:
 
       - name: clippy (workspace, all targets)
         working-directory: worker
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       # Feature-gated driver modules must build alone too.
-      - name: clippy (browsehub-core feature extremes)
+      - name: clippy (minimal core and CDP with the session broker)
         working-directory: worker
         run: |
           cargo clippy -p browsehub-core --all-targets --locked --no-default-features -- -D warnings
-          cargo clippy -p browsehub-core --all-targets --locked --all-features -- -D warnings
+          cargo clippy -p browsehub-core --all-targets --locked --no-default-features --features cdp,session-broker -- -D warnings
 
       - name: Install cargo-deny and cargo-machete
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -388,6 +394,14 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: worker
         run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
+
+      # Both CDP integration tests return early when no browser is installed.
+      - name: Require Chrome for the local CDP fixtures
+        if: runner.os == 'Linux'
+        run: |
+          browser=$(command -v google-chrome || command -v chromium)
+          test -x "$browser"
+          echo "BROWSEHUB_CHROMIUM_BIN=$browser" >> "$GITHUB_ENV"
 
       - name: cargo test
         working-directory: worker

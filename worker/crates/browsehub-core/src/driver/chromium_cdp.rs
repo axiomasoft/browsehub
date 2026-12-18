@@ -2557,6 +2557,96 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn cdp_download_is_bound_to_its_session_frame_and_guid() -> Result<()> {
+        let req = DriverDownloadRequest {
+            job_id: "job".into(),
+            profile: "p1".into(),
+            operation_kind: "fetch_binary".into(),
+            source_url: "https://portal.example.test/file".into(),
+            referer_url: None,
+            expected_filename: None,
+            max_bytes: 1024,
+            allow_html: false,
+            challenge_profile: ChallengeProfile::default(),
+            proxy_mode: "direct".into(),
+            local_proxy_port: None,
+            proxy_generation: None,
+            staging_dir: PathBuf::new(),
+            cancel: CancellationToken::new(),
+        };
+        let timeout = Duration::from_secs(5);
+        let mut nav = NavWaitState::new(
+            "tab",
+            "main",
+            &req.source_url,
+            false,
+            timeout,
+            timeout,
+            timeout,
+        );
+        let mut apply = |session: Option<&str>, method: &str, params| {
+            nav.apply_event(
+                CdpEvent {
+                    session_id: session.map(str::to_owned),
+                    method: method.into(),
+                    params,
+                },
+                "ours",
+                &req,
+            )
+        };
+        // Two tabs may request the same URL. Only our session may register a child frame.
+        apply(
+            Some("other"),
+            "Page.frameAttached",
+            json!({"frameId":"foreign"}),
+        )?;
+        apply(
+            Some("ours"),
+            "Page.frameAttached",
+            json!({"frameId":"child"}),
+        )?;
+        for (session, frame, guid) in [
+            (Some("other"), "main", "wrong-session"),
+            (None, "foreign", "wrong-frame"),
+            (None, "child", "ours"),
+            (None, "main", "late"),
+        ] {
+            apply(
+                session,
+                "Browser.downloadWillBegin",
+                json!({
+                    "frameId":frame, "guid":guid, "url":req.source_url,
+                }),
+            )?;
+        }
+        for (session, guid) in [(None, "late"), (Some("other"), "ours")] {
+            assert!(
+                apply(
+                    session,
+                    "Browser.downloadProgress",
+                    json!({
+                        "guid":guid, "state":"completed", "receivedBytes":2048,
+                    })
+                )?
+                .is_none()
+            );
+        }
+        let result = apply(
+            None,
+            "Browser.downloadProgress",
+            json!({
+                "guid":"ours", "state":"completed", "receivedBytes":1024,
+            }),
+        )?;
+        assert!(
+            matches!(result, Some(NavigationResult::FileDownload { guid, final_url, .. })
+            if guid == "ours" && final_url == req.source_url)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_a_started_and_applied_profile_reports_a_generation() {
         let mut profile = ProfileBindingState {
             mode: "proxy".to_string(),

@@ -43,10 +43,10 @@ cargo check -p browsehub-core --target x86_64-pc-windows-gnu
 |---|---|---|
 | Scope | `changes` | Which areas a branch touches compared with `main` (PHP, Rust); `main`, manual runs and CI changes test everything |
 | Quality gates | `quality-repo` | CI contract (`scripts/ci-contract.py`), actionlint with shellcheck, zizmor, shellcheck of shell scripts, domain-leak and environment-access gates, extension syntax and tests |
-| | `quality-php` | Composer validate and audit, Pint, PHPStan (max + strict rules), Rector, Packman gates (manifest, public API, error codes, config schema) |
-| | `quality-rust` | rustfmt, clippy `-D warnings` (workspace and feature extremes), cargo-deny, cargo-machete |
-| Tests and builds | `php-tests` | Unit + PostgreSQL suites on PHP 8.4/PostgreSQL 17 (with coverage floors), 8.5/18 and 8.6/18 |
-| | `rust-tests` | `cargo test` on Linux and Windows (Windows also runs clippy over its platform code) |
+| | `quality-php` | Composer validate and audit, database-free challenge and retry contracts, Pint, PHPStan (max + strict rules), Rector, Packman gates (manifest, public API, error codes, config schema) |
+| | `quality-rust` | rustfmt, clippy `-D warnings` (all features, minimal core, CDP with session broker), cargo-deny, cargo-machete |
+| Tests and builds | `php-tests` | Unit + PostgreSQL suites on PHP 8.5/PostgreSQL 17 (with coverage floors), 8.5/18 and 8.6/18 |
+| | `rust-tests` | `cargo test` on Linux and Windows (Linux requires Chrome for the loopback CDP tests, Windows also runs clippy over its platform code) |
 | | `rust-msrv`, `worker-build` | `cargo check` on the declared MSRV (1.94); release worker binaries for Linux and Windows |
 | Gate | `ci-gate` | The one required check: fails on any failed, cancelled or unexpectedly skipped job |
 

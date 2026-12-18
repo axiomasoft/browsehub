@@ -820,6 +820,19 @@ mod tests {
         assert!(store.get_valid("node-1", Some("b1:r1:e2:c2")).is_none());
     }
 
+    #[test]
+    fn broker_distinguishes_an_omitted_retry_budget_from_explicit_zero() -> Result<()> {
+        for (wire, expected) in [
+            (r#"{}"#, 2),
+            (r#"{"max_empty_body_retries":0}"#, 0),
+            (r#"{"max_empty_body_retries":10}"#, 10),
+        ] {
+            let profile: ChallengeProfile = serde_json::from_str(wire)?;
+            assert_eq!(profile.max_empty_body_retries, expected);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn broker_retries_zero_byte_responses_and_succeeds() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
