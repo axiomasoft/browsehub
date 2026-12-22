@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -23,6 +23,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 const WRITER_CHANNEL_CAPACITY: usize = 1024;
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone)]
 pub struct CdpEvent {
@@ -73,15 +74,57 @@ pub fn build_chromium_args(config: &CdpPipeConfig) -> Vec<String> {
     args
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+struct ClientState {
+    closed: AtomicBool,
+    close_reason: Mutex<Option<String>>,
+    writer_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    child: Mutex<Option<Process>>,
+    shutdown_notify: Condvar,
+}
+
+impl ClientState {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn close_reason_or(&self, fallback: &str) -> String {
+        self.close_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    fn close_with_reason(&self, reason: &str) {
+        let (waiters, effective_reason) = {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::SeqCst);
+            let mut reason_guard = self.close_reason.lock().unwrap_or_else(|e| e.into_inner());
+            let effective = reason_guard
+                .get_or_insert_with(|| reason.to_string())
+                .clone();
+            let drained: Vec<_> = map.drain().map(|(_, tx)| tx).collect();
+            (drained, effective)
+        };
+
+        {
+            let mut writer = self.writer_tx.lock().unwrap_or_else(|e| e.into_inner());
+            *writer = None;
+        }
+        self.shutdown_notify.notify_all();
+
+        for tx in waiters {
+            let _ = tx.send(Err(anyhow!("{}", effective_reason)));
+        }
+    }
+}
 
 pub struct CdpPipeClient {
     next_id: AtomicU64,
-    writer_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    pending: PendingMap,
+    state: Arc<ClientState>,
     events_tx: broadcast::Sender<CdpEvent>,
-    pipe_alive: Arc<AtomicBool>,
-    child: Mutex<Option<Process>>,
+    watcher_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     pid: u32,
 }
 
@@ -99,26 +142,33 @@ impl CdpPipeClient {
     fn from_parts(writer: File, reader: File, child: Option<Process>, pid: u32) -> Self {
         let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_CHANNEL_CAPACITY);
         let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_CHANNEL_CAPACITY);
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pipe_alive = Arc::new(AtomicBool::new(true));
+        let has_child = child.is_some();
 
-        let writer_alive = Arc::clone(&pipe_alive);
+        let state = Arc::new(ClientState {
+            closed: AtomicBool::new(false),
+            close_reason: Mutex::new(None),
+            writer_tx: Mutex::new(Some(writer_tx)),
+            pending: Mutex::new(HashMap::new()),
+            child: Mutex::new(child),
+            shutdown_notify: Condvar::new(),
+        });
+
+        let writer_state = Arc::clone(&state);
         std::thread::Builder::new()
             .name("cdp-pipe-writer".to_string())
             .spawn(move || {
                 let mut file = writer;
                 while let Some(frame) = writer_rx.blocking_recv() {
                     if file.write_all(&frame).is_err() || file.flush().is_err() {
-                        writer_alive.store(false, Ordering::SeqCst);
+                        writer_state.close_with_reason("CDP pipe write failed");
                         break;
                     }
                 }
             })
             .expect("failed to spawn cdp-pipe-writer thread");
 
-        let reader_pending = Arc::clone(&pending);
+        let reader_state = Arc::clone(&state);
         let reader_events = events_tx.clone();
-        let reader_alive = Arc::clone(&pipe_alive);
         std::thread::Builder::new()
             .name("cdp-pipe-reader".to_string())
             .spawn(move || {
@@ -136,26 +186,74 @@ impl CdpPipeClient {
                             if frame.is_empty() {
                                 continue;
                             }
-                            dispatch_incoming_frame(&frame, &reader_pending, &reader_events);
+                            dispatch_incoming_frame(&frame, &reader_state, &reader_events);
                         }
                         Err(_) => break,
                     }
                 }
 
-                reader_alive.store(false, Ordering::SeqCst);
-                fail_all_pending(&reader_pending, "CDP pipe closed before response arrived");
+                reader_state.close_with_reason("CDP pipe closed before response arrived");
             })
             .expect("failed to spawn cdp-pipe-reader thread");
 
+        let watcher_thread = if has_child {
+            let watcher_state = Arc::clone(&state);
+            Some(
+                std::thread::Builder::new()
+                    .name("cdp-pipe-watcher".to_string())
+                    .spawn(move || {
+                        loop {
+                            let mut guard = watcher_state
+                                .child
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if watcher_state.is_closed() {
+                                break;
+                            }
+                            match guard.as_mut().map(Process::is_running) {
+                                Some(Ok(true)) => {
+                                    let _ = watcher_state
+                                        .shutdown_notify
+                                        .wait_timeout(guard, CHILD_EXIT_POLL_INTERVAL);
+                                }
+                                Some(Ok(false)) => {
+                                    *guard = None;
+                                    drop(guard);
+                                    watcher_state.close_with_reason("CDP browser process exited");
+                                    break;
+                                }
+                                Some(Err(_)) | None => {
+                                    *guard = None;
+                                    drop(guard);
+                                    watcher_state
+                                        .close_with_reason("CDP browser process unavailable");
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .expect("failed to spawn cdp-pipe-watcher thread"),
+            )
+        } else {
+            None
+        };
+
         Self {
             next_id: AtomicU64::new(1),
-            writer_tx: Mutex::new(Some(writer_tx)),
-            pending,
+            state,
             events_tx,
-            pipe_alive,
-            child: Mutex::new(child),
+            watcher_thread: Mutex::new(watcher_thread),
             pid,
         }
+    }
+
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub async fn send(
@@ -175,15 +273,24 @@ impl CdpPipeClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value> {
-        if !self.pipe_alive.load(Ordering::SeqCst) {
-            bail!("CDP pipe is closed");
+        if self.state.is_closed() {
+            bail!("{}", self.state.close_reason_or("CDP pipe is closed"));
         }
 
         let tx = {
-            let guard = self.writer_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self
+                .state
+                .writer_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.clone()
         }
-        .ok_or_else(|| anyhow!("CDP pipe writer is shut down"))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "{}",
+                self.state.close_reason_or("CDP pipe writer is shut down")
+            )
+        })?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
@@ -201,12 +308,15 @@ impl CdpPipeClient {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
-            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.state.is_closed() {
+                bail!("{}", self.state.close_reason_or("CDP pipe is closed"));
+            }
             map.insert(id, resp_tx);
         }
 
         if let Err(err) = tx.send(bytes).await {
-            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&id);
             bail!("failed to enqueue CDP command '{}': {}", method, err);
         }
@@ -215,7 +325,7 @@ impl CdpPipeClient {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => bail!("CDP response channel closed for method '{}'", method),
             Err(_) => {
-                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut map = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(&id);
                 bail!(
                     "CDP command '{}' (id={}) timed out after {:?}",
@@ -232,21 +342,29 @@ impl CdpPipeClient {
     }
 
     pub fn is_alive(&self) -> bool {
-        if !self.pipe_alive.load(Ordering::SeqCst) {
+        if self.state.is_closed() {
             return false;
         }
         if self.pid == 0 {
             return true;
         }
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = self.state.child.lock().unwrap_or_else(|e| e.into_inner());
         match child.as_mut().map(Process::is_running) {
             Some(Ok(true)) => true,
-            Some(Err(_)) => false,
-            _ => {
+            Some(Ok(false)) => {
                 *child = None;
-                self.pipe_alive.store(false, Ordering::SeqCst);
+                drop(child);
+                self.state.close_with_reason("CDP browser process exited");
                 false
             }
+            Some(Err(_)) => {
+                *child = None;
+                drop(child);
+                self.state
+                    .close_with_reason("CDP browser process unavailable");
+                false
+            }
+            None => false,
         }
     }
 
@@ -256,49 +374,64 @@ impl CdpPipeClient {
 
     pub async fn shutdown(&self) {
         let Some(mut child) = self.close_pipe() else {
+            self.join_watcher();
             return;
         };
-        if matches!(child.is_running(), Ok(false)) {
-            return;
-        }
-
-        child.request_exit();
-        let deadline = Instant::now() + SHUTDOWN_GRACE_PERIOD;
-        while Instant::now() < deadline {
-            if matches!(child.is_running(), Ok(false)) {
-                return;
+        if !matches!(child.is_running(), Ok(false)) {
+            child.request_exit();
+            let deadline = Instant::now() + SHUTDOWN_GRACE_PERIOD;
+            while Instant::now() < deadline {
+                if matches!(child.is_running(), Ok(false)) {
+                    break;
+                }
+                tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
             }
-            tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
+            if !matches!(child.is_running(), Ok(false)) {
+                child.terminate_and_wait();
+            }
         }
-        child.terminate_and_wait();
+        self.join_watcher();
     }
 
     fn close_pipe(&self) -> Option<Process> {
-        self.pipe_alive.store(false, Ordering::SeqCst);
-        {
-            let mut writer = self.writer_tx.lock().unwrap_or_else(|e| e.into_inner());
-            *writer = None;
+        self.state.close_with_reason("CDP client shut down");
+        self.state
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn join_watcher(&self) {
+        let handle = self
+            .watcher_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
         }
-        self.child.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn shutdown_blocking(&self) {
         let Some(mut child) = self.close_pipe() else {
+            self.join_watcher();
             return;
         };
-        if matches!(child.is_running(), Ok(false)) {
-            return;
-        }
-
-        child.request_exit();
-        let deadline = Instant::now() + SHUTDOWN_GRACE_PERIOD;
-        while Instant::now() < deadline {
-            if matches!(child.is_running(), Ok(false)) {
-                return;
+        if !matches!(child.is_running(), Ok(false)) {
+            child.request_exit();
+            let deadline = Instant::now() + SHUTDOWN_GRACE_PERIOD;
+            while Instant::now() < deadline {
+                if matches!(child.is_running(), Ok(false)) {
+                    break;
+                }
+                std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
             }
-            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+            if !matches!(child.is_running(), Ok(false)) {
+                child.terminate_and_wait();
+            }
         }
-        child.terminate_and_wait();
+        self.join_watcher();
     }
 }
 
@@ -310,7 +443,7 @@ impl Drop for CdpPipeClient {
 
 fn dispatch_incoming_frame(
     frame: &[u8],
-    pending: &PendingMap,
+    state: &ClientState,
     events_tx: &broadcast::Sender<CdpEvent>,
 ) {
     let Ok(msg) = serde_json::from_slice::<Value>(frame) else {
@@ -319,7 +452,7 @@ fn dispatch_incoming_frame(
 
     if let Some(id) = msg.get("id").and_then(Value::as_u64) {
         let waiter = {
-            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = state.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&id)
         };
         if let Some(tx) = waiter {
@@ -344,16 +477,6 @@ fn dispatch_incoming_frame(
             params,
             session_id,
         });
-    }
-}
-
-fn fail_all_pending(pending: &PendingMap, reason: &str) {
-    let waiters: Vec<_> = {
-        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-        map.drain().map(|(_, tx)| tx).collect()
-    };
-    for tx in waiters {
-        let _ = tx.send(Err(anyhow!("{}", reason)));
     }
 }
 
@@ -711,5 +834,246 @@ mod tests {
 
         let hashes = extract_spki_hashes_from_pem(pem.as_bytes()).expect("extract spki");
         assert_eq!(hashes, vec![expected_hash.clone(), expected_hash]);
+    }
+
+    fn write_frame(writer: &mut File, value: &Value) {
+        let mut bytes = serde_json::to_vec(value).expect("serialize frame");
+        bytes.push(0u8);
+        writer.write_all(&bytes).expect("write frame");
+        writer.flush().expect("flush frame");
+    }
+
+    fn read_frame(reader: &mut BufReader<File>) -> Option<Value> {
+        let mut buf = Vec::new();
+        let n = reader.read_until(0u8, &mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if buf.last() == Some(&0u8) {
+            buf.pop();
+        }
+        serde_json::from_slice(&buf).ok()
+    }
+
+    #[test]
+    #[ignore = "entry point for cross-platform CDP pipe exit fixture"]
+    fn cdp_pipe_exit_fixture() {
+        let mode = crate::env::args()
+            .find_map(|arg| arg.strip_prefix("--fixture-mode=").map(str::to_owned))
+            .unwrap_or_else(|| "exit_after_two".to_string());
+        let Some((input, mut output)) = process::open_fixture_pipes() else {
+            return;
+        };
+        let mut reader = BufReader::new(input);
+
+        match mode.as_str() {
+            "exit_after_two" => {
+                let mut seen = Vec::new();
+                for _ in 0..2 {
+                    let Some(cmd) = read_frame(&mut reader) else {
+                        return;
+                    };
+                    seen.push(cmd["id"].as_u64().unwrap_or(0));
+                }
+                write_frame(
+                    &mut output,
+                    &json!({"method": "Fixture.receivedTwo", "params": {"ids": seen}}),
+                );
+                // Exit without replying to the two commands (parent still holds a write-end clone).
+                std::process::exit(0);
+            }
+            "hang_alive" => {
+                let _ = read_frame(&mut reader);
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            "reply_and_exit" => {
+                if let Some(cmd) = read_frame(&mut reader) {
+                    let id = cmd["id"].as_u64().unwrap_or(0);
+                    write_frame(
+                        &mut output,
+                        &json!({"id": id, "result": {"ok": true, "mode": "reply_and_exit"}}),
+                    );
+                }
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn exited_child_with_held_pipe_fails_all_pending_before_timeout() {
+        let (writer, reader, child, held_write) =
+            process::spawn_pipe_fixture("exit_after_two").expect("spawn fixture");
+        let pid = child.id();
+        let client = Arc::new(CdpPipeClient::from_parts(writer, reader, Some(child), pid));
+        let mut events_rx = client.subscribe_events();
+
+        let c1 = Arc::clone(&client);
+        let c2 = Arc::clone(&client);
+        let t1 = tokio::spawn(async move {
+            c1.send_with_timeout("Cmd.one", json!({}), None, Duration::from_secs(5))
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            c2.send_with_timeout("Cmd.two", json!({}), None, Duration::from_secs(5))
+                .await
+        });
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+            .await
+            .expect("fixture confirmation event timed out")
+            .expect("event recv");
+        assert_eq!(ev.method, "Fixture.receivedTwo");
+
+        let started = Instant::now();
+        let (r1, r2) = tokio::join!(t1, t2);
+        let elapsed = started.elapsed();
+
+        let e1 = r1.expect("join1").expect_err("cmd1 must fail on exit");
+        let e2 = r2.expect("join2").expect_err("cmd2 must fail on exit");
+        eprintln!("held-pipe exit detected in {elapsed:?}: cmd1={e1}; cmd2={e2}");
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt failure before 5s timeout, got {elapsed:?}"
+        );
+        assert!(
+            !e1.to_string().contains("timed out") && !e2.to_string().contains("timed out"),
+            "errors should report process exit, not timeout: {e1} | {e2}"
+        );
+        assert_eq!(client.pending_count(), 0);
+        assert!(!client.is_alive());
+
+        // Drop the held write end only AFTER both pending commands already failed.
+        drop(held_write);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn eof_without_child_fails_pending_commands() {
+        let (c2b_read, c2b_write) = process::create_pipe().expect("c2b pipe");
+        let (b2c_read, b2c_write) = process::create_pipe().expect("b2c pipe");
+        let client = CdpPipeClient::from_raw_pipes(File::from(c2b_write), File::from(b2c_read));
+
+        let peer = std::thread::spawn(move || {
+            let mut reader = BufReader::new(File::from(c2b_read));
+            let _ = read_frame(&mut reader);
+            drop(b2c_write);
+        });
+
+        let err = client
+            .send_with_timeout("Target.getTargets", json!({}), None, Duration::from_secs(5))
+            .await
+            .expect_err("EOF must fail pending command");
+        assert!(err.to_string().contains("closed"), "unexpected err: {err}");
+        assert_eq!(client.pending_count(), 0);
+        assert!(!client.is_alive());
+        peer.join().expect("peer join");
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_unresponsive_child_hits_command_timeout() {
+        let (writer, reader, child, _held_write) =
+            process::spawn_pipe_fixture("hang_alive").expect("spawn fixture");
+        let pid = child.id();
+        let client = CdpPipeClient::from_parts(writer, reader, Some(child), pid);
+
+        let err = client
+            .send_with_timeout("Page.navigate", json!({}), None, Duration::from_millis(150))
+            .await
+            .expect_err("unresponsive live child must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert_eq!(client.pending_count(), 0);
+        assert!(client.is_alive());
+
+        client.shutdown().await;
+        assert!(!client.is_alive());
+    }
+
+    #[tokio::test]
+    async fn response_racing_with_process_exit_completes_cleanly() {
+        let (writer, reader, child, _held_write) =
+            process::spawn_pipe_fixture("reply_and_exit").expect("spawn fixture");
+        let pid = child.id();
+        let client = CdpPipeClient::from_parts(writer, reader, Some(child), pid);
+
+        let res = client
+            .send_with_timeout(
+                "Browser.getVersion",
+                json!({}),
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+        match res {
+            Ok(val) => assert_eq!(val["mode"], "reply_and_exit"),
+            Err(err) => assert!(!err.to_string().contains("timed out"), "got: {err}"),
+        }
+        assert_eq!(client.pending_count(), 0);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_shutdown_is_idempotent() {
+        let (c2b_read, c2b_write) = process::create_pipe().expect("c2b pipe");
+        let (b2c_read, b2c_write) = process::create_pipe().expect("b2c pipe");
+        let client = CdpPipeClient::from_raw_pipes(File::from(c2b_write), File::from(b2c_read));
+
+        client.shutdown().await;
+        client.shutdown().await;
+        assert!(!client.is_alive());
+        assert_eq!(client.pending_count(), 0);
+        drop(c2b_read);
+        drop(b2c_write);
+    }
+
+    #[tokio::test]
+    async fn recreated_client_ignores_responses_from_old_pipe() {
+        let (old_c2b_read, old_c2b_write) = process::create_pipe().expect("old c2b");
+        let (old_b2c_read, old_b2c_write) = process::create_pipe().expect("old b2c");
+        let old_client =
+            CdpPipeClient::from_raw_pipes(File::from(old_c2b_write), File::from(old_b2c_read));
+        old_client.shutdown().await;
+        let mut old_writer = File::from(old_b2c_write);
+        drop(old_c2b_read);
+
+        let (new_c2b_read, new_c2b_write) = process::create_pipe().expect("new c2b");
+        let (new_b2c_read, new_b2c_write) = process::create_pipe().expect("new b2c");
+        let new_client =
+            CdpPipeClient::from_raw_pipes(File::from(new_c2b_write), File::from(new_b2c_read));
+
+        let peer = std::thread::spawn(move || {
+            let mut reader = BufReader::new(File::from(new_c2b_read));
+            let cmd = read_frame(&mut reader).expect("new cmd");
+            let id = cmd["id"].as_u64().expect("id");
+            // Send a poisoned response with the same id on the OLD pipe first.
+            write_frame(
+                &mut old_writer,
+                &json!({"id": id, "result": {"source": "old_pipe"}}),
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            let mut new_writer = File::from(new_b2c_write);
+            write_frame(
+                &mut new_writer,
+                &json!({"id": id, "result": {"source": "new_pipe"}}),
+            );
+        });
+
+        let result = new_client
+            .send_with_timeout(
+                "Browser.getVersion",
+                json!({}),
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("new client response");
+        assert_eq!(result["source"], "new_pipe");
+        peer.join().expect("peer");
+        new_client.shutdown().await;
     }
 }
