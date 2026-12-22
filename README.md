@@ -70,4 +70,5 @@ make ci-lint          # CI contract, actionlint and zizmor (offline)
 
 Coverage floors only move up: a floor two or more points below its measurement fails the job
 until it is raised. Improvement proposals that are out of scope for routine changes live in
-[QUALITY-PROPOSALS.md](QUALITY-PROPOSALS.md).
+[QUALITY-PROPOSALS.md](QUALITY-PROPOSALS.md). The [implementation backlog](backlog/README.md)
+tracks worker and API tasks with acceptance criteria and verification steps.
