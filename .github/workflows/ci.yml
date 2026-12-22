@@ -148,7 +148,7 @@ jobs:
           annotations: true
 
       - name: shellcheck
-        run: shellcheck --severity=warning bin/php84 worker/packaging/*.sh
+        run: shellcheck --severity=warning bin/php85 worker/packaging/*.sh
 
       - name: Domain leak gate and environment access gate
         run: |

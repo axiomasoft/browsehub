@@ -895,11 +895,11 @@ final readonly class TaskRepository
 
         if ($uploadOperationId !== null && $this->isPgsql()) {
             $locksTable = $this->table('task_upload_locks');
-            $lockClause = " AND EXISTS (SELECT 1 FROM {$locksTable} l WHERE l.task_id = {$tasksTable}.id AND l.operation_id = ? AND l.expires_at > clock_timestamp())";
+            $lockClause = " AND EXISTS (SELECT 1 FROM {$locksTable} l WHERE l.task_id = {$tasksTable}.id AND l.operation_id = ? AND l.expires_at > clock_timestamp() FOR UPDATE)";
             $bindings[] = $uploadOperationId;
         }
 
-        return $this->db->update(
+        $save = fn (): bool => $this->db->update(
             "UPDATE {$tasksTable}
              SET multipart_upload = ?::jsonb,
                  updated_at = clock_timestamp()
@@ -911,6 +911,18 @@ final readonly class TaskRepository
                AND {$liveLease}{$lockClause}",
             $bindings,
         ) === 1;
+
+        if ($lockClause === '') {
+            return $save();
+        }
+
+        // Lock the task first, then pin the upload owner until the session update commits.
+        // A plain EXISTS can see the previous owner while UPDATE waits on the task row.
+        return $this->runLockedTransaction(function () use ($tasksTable, $taskId, $save): bool {
+            $this->db->selectOne("SELECT id FROM {$tasksTable} WHERE id = ? FOR UPDATE", [$taskId], false);
+
+            return $save();
+        });
     }
 
     /**

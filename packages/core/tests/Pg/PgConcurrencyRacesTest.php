@@ -1058,6 +1058,10 @@ it('race (j): expired upload owner recovers cleanly and late owner cannot unlock
     expect($guard->releaseClaim($claim1))->toBeFalse()
         ->and($guard->isOwnedBy($claim2))->toBeTrue();
 
+    expect($repo->saveMultipartSession($taskId, $ws['workstation_id'], 'p01', 1, ['key' => 'winner'], $claim2->operationId))->toBeTrue()
+        ->and($repo->saveMultipartSession($taskId, $ws['workstation_id'], 'p01', 1, ['key' => 'late'], $claim1->operationId))->toBeFalse()
+        ->and($repo->findById($taskId)?->multipart_upload)->toBe(['key' => 'winner']);
+
     // Late markUploaded from owner 1 MUST return upload_in_progress.
     $sha = hash('sha256', '%PDF-1.4-j');
     $staged1 = new StagedArtifact('bh-pg-tests/tmp/op-1/'.$sha, $sha, 10, 'j.pdf', 'application/pdf');

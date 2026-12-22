@@ -507,7 +507,7 @@ it('rejects a multipart completion when the lease expires or the owner cancels d
         return $staged;
     });
     $mp->shouldReceive('deleteStaging')->once()->with('committed/key-1');
-    $mp->shouldReceive('deleteStaging')->once()->with('staging/key-1');
+    $mp->shouldNotReceive('deleteStaging')->with('staging/key-1');
     $storage = Mockery::mock(ArtifactStorage::class);
     $storage->shouldNotReceive('commitLocked');
     $storage->shouldReceive('cleanupStaged')->once()->with($staged);
@@ -516,7 +516,7 @@ it('rejects a multipart completion when the lease expires or the owner cancels d
 
     $repo = makeTaskRepoForMultipart($db, $storage, gate: $gate);
     $service = new MultipartUploadService($repo, $mp, $validator, $storage);
-    $result = $service->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
+    $result = $service->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024, 'op-1');
     $task = $repo->findById($ids['task_id']);
     expect($result['outcome'])->toBe('lease_superseded')
         ->and($task?->artifact_ref)->toBeNull()

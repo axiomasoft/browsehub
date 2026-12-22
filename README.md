@@ -57,7 +57,7 @@ Pest mutation testing over the task, lease and profile-sync code. Start it from 
 with `gh workflow run deep-checks.yml -f check=all -f flaky-runs=5`, or through the
 `deep-checks` input of `ci.yml` for a branch whose copy is not on `main` yet.
 
-Locally, with PHP 8.4 (`bin/php84`), a PostgreSQL test database (`PGSQL_*` variables) and the
+Locally, with PHP 8.5 (`bin/php85`), a PostgreSQL test database (`PGSQL_*` variables) and the
 Rust toolchain from `worker/rust-toolchain.toml`:
 
 ```sh

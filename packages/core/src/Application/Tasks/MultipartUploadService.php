@@ -286,7 +286,9 @@ final readonly class MultipartUploadService
                 throw $error;
             }
 
-            $deleteStaging = true;
+            // A replacement owner can still need the same multipart source. On a
+            // failed guarded commit, clean up only this operation's promoted copy.
+            $deleteStaging = $uploadOperationId === null;
 
             $persisted = $this->tasks->markUploaded(
                 taskId: $taskId,
@@ -304,6 +306,7 @@ final readonly class MultipartUploadService
             }
 
             $committed = true;
+            $deleteStaging = true;
             $artifact = $persisted['artifact'];
 
             return [

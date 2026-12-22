@@ -41,34 +41,34 @@ ext-test:
 	test -n "$$files" && node --test $$files
 
 lint:
-	./bin/php84 vendor/bin/pint
+	./bin/php85 vendor/bin/pint
 
 lint-check:
-	./bin/php84 vendor/bin/pint --test
+	./bin/php85 vendor/bin/pint --test
 
 analyse:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/phpstan analyse --memory-limit=1G --no-progress
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/phpstan analyse --memory-limit=1G --no-progress
 
 refactor-check:
-	./bin/php84 vendor/bin/rector process --dry-run
+	./bin/php85 vendor/bin/rector process --dry-run
 
 gate:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman gate
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman gate
 
 php-api:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman php-api --check
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman php-api --check
 
 error-codes:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman error-codes --check
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman error-codes --check
 
 config-schema:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman config-schema --check
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman config-schema --check
 
 php-test:
-	./bin/php84 vendor/bin/pest --exclude-group=pg --exclude-group=docker-rig
+	./bin/php85 vendor/bin/pest --exclude-group=pg --exclude-group=docker-rig
 
 php-test-pg:
-	./bin/php84 vendor/bin/pest --group=pg
+	./bin/php85 vendor/bin/pest --group=pg
 
 # Same contract, workflow lint and security audit as the CI repository gate.
 ci-contract:
@@ -82,7 +82,7 @@ ci-lint: ci-contract
 
 # Full suite with coverage (pcov) against PostgreSQL, then the per-path floors CI enforces.
 coverage-floors:
-	./bin/php84 vendor/bin/pest --coverage-clover build/coverage/clover.xml
+	./bin/php85 vendor/bin/pest --coverage-clover build/coverage/clover.xml
 	python3 -B scripts/coverage-floors.py build/coverage/clover.xml
 
 quality:
