@@ -14,6 +14,7 @@ use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Database\SchemaTables;
 use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Domain\Dto\StoredArtifact;
+use BrowseHub\Domain\Dto\TaskFailureResult;
 use BrowseHub\Domain\Enums\TaskStatus;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use Closure;
@@ -414,11 +415,10 @@ final readonly class TaskRepository
     }
 
     /**
-     * Record a worker failure: requeue to `pending` when retryable and attempts remain, or fail terminally.
-     *
-     * @return array{outcome: 'requeued'|'failed'|'not_found'|'forbidden'|'lease_superseded', status?: string, attempts?: int}
+     * Record a worker failure with a strongly typed {@see TaskFailureResult}.
+     * Requeues to `pending` when retryable and attempts remain, or fails terminally.
      */
-    public function markFailed(
+    public function recordFailure(
         string $taskId,
         string $workstationId,
         string $profileName,
@@ -426,10 +426,10 @@ final readonly class TaskRepository
         string $errorCode,
         ?string $detail,
         bool $retryable,
-    ): array {
+    ): TaskFailureResult {
         $snapshot = $this->findById($taskId);
         if (! $snapshot instanceof Task) {
-            return ['outcome' => 'not_found'];
+            return TaskFailureResult::notFound();
         }
 
         /** @var array{key: string, upload_id: string}|null $abortTarget */
@@ -445,7 +445,7 @@ final readonly class TaskRepository
             $detail,
             $retryable,
             &$abortTarget,
-        ): array {
+        ): TaskFailureResult {
             // Invariant I1: pre-lock before locking bh_tasks.
             $this->observer?->lockBeforeTask($snapshot, null);
 
@@ -455,7 +455,11 @@ final readonly class TaskRepository
 
             $guard = $this->checkLeaseAccess($lockedTask, $workstationId, $profileName, $leaseAttempt);
             if ($guard !== null || ! $lockedTask instanceof Task) {
-                return ['outcome' => $guard ?? 'not_found'];
+                return match ($guard) {
+                    'forbidden' => TaskFailureResult::forbidden(),
+                    'lease_superseded' => TaskFailureResult::leaseSuperseded(),
+                    default => TaskFailureResult::notFound(),
+                };
             }
 
             $attempts = $lockedTask->attempts;
@@ -463,8 +467,8 @@ final readonly class TaskRepository
 
             $canRetry = $retryable && ! in_array($errorCode, self::PERMANENT_ERROR_CODES, true);
             $nextStatus = ($canRetry && $attempts < $maxAttempts)
-                ? TaskStatus::Pending->value
-                : TaskStatus::Failed->value;
+                ? TaskStatus::Pending
+                : TaskStatus::Failed;
 
             $updated = $this->db->update(
                 "UPDATE {$tasksTable}
@@ -481,35 +485,59 @@ final readonly class TaskRepository
                    AND assigned_workstation_id = ?
                    AND assigned_profile_name = ?
                    AND attempts = ?",
-                [$nextStatus, $errorCode, $detail, $taskId, $workstationId, $profileName, $leaseAttempt],
+                [$nextStatus->value, $errorCode, $detail, $taskId, $workstationId, $profileName, $leaseAttempt],
             );
 
             if ($updated !== 1) {
-                return ['outcome' => 'lease_superseded'];
+                return TaskFailureResult::leaseSuperseded();
             }
 
             $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
             $fresh = $this->findById($taskId) ?? $lockedTask;
 
-            if ($nextStatus === TaskStatus::Failed->value) {
+            if ($nextStatus === TaskStatus::Failed) {
                 $this->observer?->onFailed($this->observerSnapshot($fresh, $lockedTask), $errorCode, $detail);
-            } else {
-                $this->outbox->workAvailable($fresh->route_pool_key);
+
+                return TaskFailureResult::failed($attempts);
             }
 
-            return [
-                'outcome' => $nextStatus === TaskStatus::Pending->value ? 'requeued' : 'failed',
-                'status' => $nextStatus,
-                'attempts' => $attempts,
-            ];
+            $this->outbox->workAvailable($fresh->route_pool_key);
+
+            return TaskFailureResult::requeued($attempts);
         });
 
         // Best-effort S3 multipart abort strictly outside the DB transaction (I3).
-        if ($abortTarget !== null && in_array($result['outcome'], ['requeued', 'failed'], true)) {
+        if ($abortTarget !== null && $result->outcome->isTransitioned()) {
             $this->bestEffortAbortMultipart($abortTarget['key'], $abortTarget['upload_id']);
         }
 
         return $result;
+    }
+
+    /**
+     * Record a worker failure: requeue to `pending` when retryable and attempts remain, or fail terminally.
+     * Kept for v1.x public API compatibility; prefer {@see self::recordFailure()} for typed outcomes.
+     *
+     * @return array{outcome: 'requeued'|'failed'|'not_found'|'forbidden'|'lease_superseded', status?: string, attempts?: int}
+     */
+    public function markFailed(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        string $errorCode,
+        ?string $detail,
+        bool $retryable,
+    ): array {
+        return $this->recordFailure(
+            taskId: $taskId,
+            workstationId: $workstationId,
+            profileName: $profileName,
+            leaseAttempt: $leaseAttempt,
+            errorCode: $errorCode,
+            detail: $detail,
+            retryable: $retryable,
+        )->toArray();
     }
 
     /**

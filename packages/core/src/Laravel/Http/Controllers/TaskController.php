@@ -12,6 +12,7 @@ use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Routing\AllowedHostsResolver;
 use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Domain\Enums\OperationKind;
+use BrowseHub\Domain\Enums\TaskFailureOutcome;
 use BrowseHub\Domain\Enums\TransferMode;
 use BrowseHub\Errors\BrowseHubErrorCode;
 use BrowseHub\Infrastructure\Eloquent\Task;
@@ -206,7 +207,7 @@ final readonly class TaskController
         $retryable = (bool) ($validated['retryable'] ?? false);
         $profileName = is_string($validated['profile_name'] ?? null) ? $validated['profile_name'] : '';
 
-        $result = $this->tasks->markFailed(
+        $result = $this->tasks->recordFailure(
             taskId: $canonicalTaskId,
             workstationId: $workstation->id,
             profileName: $profileName,
@@ -216,14 +217,14 @@ final readonly class TaskController
             retryable: $retryable,
         );
 
-        return match ($result['outcome']) {
-            'not_found' => $this->jsonError('Task not found.', 404),
-            'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
-            'lease_superseded' => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
-            'requeued', 'failed' => response()->json([
+        return match ($result->outcome) {
+            TaskFailureOutcome::NotFound => $this->jsonError('Task not found.', 404),
+            TaskFailureOutcome::Forbidden => $this->jsonError('Task belongs to another workstation or profile.', 403),
+            TaskFailureOutcome::LeaseSuperseded => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
+            TaskFailureOutcome::Requeued, TaskFailureOutcome::Failed => response()->json([
                 'task_id' => $canonicalTaskId,
-                'status' => $result['status'] ?? null,
-                'attempts' => $result['attempts'] ?? null,
+                'status' => $result->transitionedStatus()->value,
+                'attempts' => $result->transitionedAttempts(),
             ], 200, self::NO_STORE),
         };
     }

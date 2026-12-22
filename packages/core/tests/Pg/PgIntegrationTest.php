@@ -463,3 +463,105 @@ it('executes full HTTP v1 control-plane, task upload guards, Centrifugo connect 
     // Keep neutral UUID check clean
     expect(Str::isUuid((string) $okUpload->json('task_id')))->toBeTrue();
 });
+
+it('returns identical v1 HTTP responses for all five recordFailure outcomes without leaking foreign task state', function (): void {
+    $sync = app(WorkstationSyncService::class);
+    $queue = app(TaskQueueService::class);
+    $repo = app(TaskRepository::class);
+
+    $wsA = $sync->registerWorkstation('ws-fail-a', 'pool-alpha');
+    $wsB = $sync->registerWorkstation('ws-fail-b', 'pool-alpha');
+
+    $task = $this->db->transaction(static fn () => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'fail-http',
+        consumerRef: 'five-outcomes',
+        idempotencyKey: 'five-outcomes-1',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/files/fail.pdf',
+        routePoolKey: 'pool-alpha',
+        contextPayload: ['max_attempts' => 2],
+    ))->task);
+
+    $claim1 = $repo->claimNext($wsA['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($claim1?->attempts)->toBe(1);
+
+    // 1. not_found: HTTP 404 without state fields
+    $missingId = (string) Str::uuid();
+    $notFound = $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$wsA['token'],
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$missingId}/fail", [
+        'profile_name' => 'p01',
+        'error_code' => 'http_503',
+        'retryable' => true,
+    ])->assertStatus(404);
+    expect($notFound->json())->toBe(['error' => 'Task not found.']);
+
+    // 2. forbidden: HTTP 403 without leaking owner or changing task
+    $forbidden = $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$wsB['token'],
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$task->id}/fail", [
+        'profile_name' => 'p02',
+        'error_code' => 'http_503',
+        'retryable' => true,
+    ])->assertStatus(403);
+    expect($forbidden->json())->toBe(['error' => 'Task belongs to another workstation or profile.']);
+
+    // 3. requeued: HTTP 200, pending, attempts=1
+    $requeued = $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$wsA['token'],
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$task->id}/fail", [
+        'profile_name' => 'p01',
+        'error_code' => 'http_503',
+        'retryable' => true,
+    ])->assertStatus(200);
+    expect($requeued->json())->toBe([
+        'task_id' => $task->id,
+        'status' => 'pending',
+        'attempts' => 1,
+    ]);
+
+    // 4. lease_superseded: HTTP 409, active attempt 2 untouched
+    $claim2 = $repo->claimNext($wsA['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($claim2?->attempts)->toBe(2);
+
+    $superseded = $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$wsA['token'],
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$task->id}/fail", [
+        'profile_name' => 'p01',
+        'error_code' => 'http_503',
+        'retryable' => true,
+    ])->assertStatus(409);
+    expect($superseded->json())->toBe([
+        'error' => 'Task lease superseded or inactive.',
+        'code' => BrowseHubErrorCode::LeaseSuperseded->wireCode(),
+    ]);
+
+    // 5. failed: HTTP 200, failed, attempts=2
+    $failed = $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$wsA['token'],
+        'X-BrowseHub-Lease-Attempt' => '2',
+    ])->postJson("/api/browsehub/v1/tasks/{$task->id}/fail", [
+        'profile_name' => 'p01',
+        'error_code' => 'http_503',
+        'retryable' => true,
+    ])->assertStatus(200);
+    expect($failed->json())->toBe([
+        'task_id' => $task->id,
+        'status' => 'failed',
+        'attempts' => 2,
+    ]);
+});

@@ -9,8 +9,10 @@ use BrowseHub\Application\Tasks\UploadLockGuard;
 use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
+use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
 use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\Support\PgTestCase;
+use BrowseHub\Domain\Dto\CompletedMultipart;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
 use BrowseHub\Domain\Dto\RouteDescriptor;
 use BrowseHub\Domain\Dto\StagedArtifact;
@@ -464,4 +466,117 @@ it('enforces every worker-failure-codes.json vector and mixed-version compatibil
     expect($stillAttempt2?->status)->toBe(TaskStatus::Leased)
         ->and($stillAttempt2?->attempts)->toBe(2)
         ->and($stillAttempt2?->assigned_workstation_id)->toBe($ws);
+});
+
+it('notifies observer and aborts multipart staging at most once across retries, terminal failure, and late reports', function (): void {
+    $observer = bhRecordingObserver();
+    $aborted = [];
+    $deleted = [];
+    $mp = new class($aborted, $deleted) implements MultipartArtifactStorage
+    {
+        /** @param list<array{key: string, upload_id: string}> $aborted
+         * @param list<string> $deleted */
+        public function __construct(
+            private array &$aborted,
+            private array &$deleted,
+        ) {}
+
+        public function isEnabled(): bool
+        {
+            return true;
+        }
+
+        public function partSizeBytes(): int
+        {
+            return 8 * 1024 * 1024;
+        }
+
+        public function maxBytes(): int
+        {
+            return 256 * 1024 * 1024;
+        }
+
+        public function uploadTtlSeconds(): int
+        {
+            return 600;
+        }
+
+        public function start(string $stagingKey): string
+        {
+            return 'up-1';
+        }
+
+        public function signedParts(string $stagingKey, string $uploadId, int $bytes, array $checksums, int $expiresAt): array
+        {
+            return [];
+        }
+
+        public function completeStaging(string $stagingKey, string $uploadId, int $bytes, array $checksums): CompletedMultipart
+        {
+            throw new LogicException('Not used');
+        }
+
+        public function readPrefix(CompletedMultipart $completed, int $bytes = 8192): string
+        {
+            return '';
+        }
+
+        public function promoteStaged(Task $task, CompletedMultipart $completed, string $sha256, int $bytes, string $filename, string $mime, ?string $detectedExtension = null): StagedArtifact
+        {
+            throw new LogicException('Not used');
+        }
+
+        public function abort(string $stagingKey, string $uploadId): void
+        {
+            $this->aborted[] = ['key' => $stagingKey, 'upload_id' => $uploadId];
+        }
+
+        public function deleteStaging(string $stagingKey): void
+        {
+            $this->deleted[] = $stagingKey;
+        }
+    };
+
+    $repo = new TaskRepository(
+        db: $this->db,
+        tasksOptions: app(TasksOptions::class),
+        locksOptions: new LocksOptions,
+        outbox: app(ControlOutbox::class),
+        multipartStorage: $mp,
+        observer: $observer,
+    );
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-once', 'pool-alpha')['workstation_id'];
+    $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(bhRequest('once-task', ['max_attempts' => 2]))->task);
+
+    expect($repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->attempts)->toBe(1);
+    expect($repo->saveMultipartSession($task->id, $ws, 'p01', 1, ['key' => 'staging/mp-1', 'upload_id' => 'up-1']))->toBeTrue();
+
+    // Retryable failure on attempt 1 aborts staging once and does NOT emit onFailed.
+    $r1 = $repo->recordFailure($task->id, $ws, 'p01', 1, 'http_503', 'temp', true);
+    expect($r1->toArray())->toBe(['outcome' => 'requeued', 'status' => 'pending', 'attempts' => 1])
+        ->and($aborted)->toBe([['key' => 'staging/mp-1', 'upload_id' => 'up-1']])
+        ->and($observer->events)->not->toContain('failed:once-task:http_503');
+
+    // Attempt 2 starts a new multipart session; late attempt 1 report is ignored (no abort, no notify).
+    expect($repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->attempts)->toBe(2);
+    expect($repo->saveMultipartSession($task->id, $ws, 'p01', 2, ['key' => 'staging/mp-2', 'upload_id' => 'up-2']))->toBeTrue();
+
+    $late = $repo->recordFailure($task->id, $ws, 'p01', 1, 'http_404', 'late', false);
+    expect($late->toArray())->toBe(['outcome' => 'lease_superseded'])
+        ->and($aborted)->toHaveCount(1);
+
+    // Final failure on attempt 2 aborts mp-2 once and emits onFailed exactly once.
+    $r2 = $repo->recordFailure($task->id, $ws, 'p01', 2, 'http_503', 'exhausted', true);
+    expect($r2->toArray())->toBe(['outcome' => 'failed', 'status' => 'failed', 'attempts' => 2])
+        ->and($aborted)->toBe([
+            ['key' => 'staging/mp-1', 'upload_id' => 'up-1'],
+            ['key' => 'staging/mp-2', 'upload_id' => 'up-2'],
+        ])
+        ->and($observer->events)->toContain('failed:once-task:http_503');
+
+    // Duplicate terminal report does not notify or abort again.
+    $dup = $repo->recordFailure($task->id, $ws, 'p01', 2, 'http_503', 'dup', true);
+    expect($dup->toArray())->toBe(['outcome' => 'lease_superseded'])
+        ->and($aborted)->toHaveCount(2)
+        ->and(count(array_filter($observer->events, static fn (string $e): bool => str_starts_with($e, 'failed:'))))->toBe(1);
 });
