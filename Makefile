@@ -64,6 +64,7 @@ php-test-pg:
 # Same contract, workflow lint and security audit as the CI repository gate.
 ci-contract:
 	python3 -B scripts/ci-contract.py
+	python3 -B scripts/check-error-contracts.py
 	python3 -B -m unittest discover -s tests/ci -p 'test_*.py'
 
 ci-lint: ci-contract

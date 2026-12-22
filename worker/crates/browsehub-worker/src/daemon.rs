@@ -2229,14 +2229,30 @@ async fn clear_active_download(
 
 fn sanitize_error_code(raw: &str) -> String {
     let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
         .take(64)
         .collect();
     if clean.is_empty() {
         "source_unavailable".to_string()
     } else {
         clean
+    }
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::sanitize_error_code;
+
+    #[test]
+    fn sanitize_error_code_matches_server_wire_format() {
+        assert_eq!(sanitize_error_code("HTTP_503"), "http_503");
+        assert_eq!(sanitize_error_code("bad code!"), "badcode");
+        assert_eq!(sanitize_error_code("a.b-c_1"), "a.b-c_1");
+        assert_eq!(sanitize_error_code("!!!"), "source_unavailable");
+        assert_eq!(sanitize_error_code(&"x".repeat(100)).len(), 64);
     }
 }
 

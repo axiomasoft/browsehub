@@ -46,6 +46,7 @@ final readonly class TaskRepository
         'http_404',
         'http_410',
         'lease_superseded',
+        'multipart_conflict',
     ];
 
     public function __construct(

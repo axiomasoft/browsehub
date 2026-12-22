@@ -18,6 +18,7 @@ def load(name: str):
 
 
 contract = load('ci-contract')
+error_contracts = load('check-error-contracts')
 floors = load('coverage-floors')
 
 SHA = 'a' * 40
@@ -118,6 +119,64 @@ class CoverageFloorsTest(unittest.TestCase):
         self.assertEqual(document['format'], floors.FORMAT)
         for prefix in document['floors']:
             self.assertTrue((ROOT / prefix).is_dir(), prefix)
+
+
+class ErrorContractsTest(unittest.TestCase):
+    def copy_contract_files(self) -> Path:
+        import shutil
+        root = Path(tempfile.mkdtemp())
+        for rel in (
+            'packages/core/resources/contracts/error-codes.json',
+            'packages/core/src/Errors/BrowseHubErrorCode.php',
+            'packages/core/src/Infrastructure/Repositories/TaskRepository.php',
+            'worker/tests/fixtures/api-error-vectors.json',
+            'worker/tests/fixtures/worker-failure-codes.json',
+            'worker/crates/browsehub-core/src/upload_failure.rs',
+            'worker/crates/browsehub-core/src/driver/mod.rs',
+            'worker/extension/background.js',
+            'worker/extension/offscreen.js',
+            'worker/extension/download-utils.mjs',
+        ):
+            src = ROOT / rel
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        return root
+
+    def test_the_repository_error_contracts_are_aligned(self) -> None:
+        self.assertEqual(error_contracts.check(ROOT), [])
+
+    def test_reports_unsupported_php_to_rust_code_with_direction_and_name(self) -> None:
+        import json
+        root = self.copy_contract_files()
+        catalog_path = root / 'packages/core/resources/contracts/error-codes.json'
+        catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+        catalog['codes'].append({
+            'code': 'browsehub.invented_api_code',
+            'status': 422,
+            'retryable': False,
+            'category': 'validation',
+        })
+        catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+        problems = error_contracts.check(root)
+        self.assertTrue(
+            any('php_to_rust' in p and 'invented_api_code' in p for p in problems),
+            problems,
+        )
+
+    def test_reports_unsupported_rust_to_php_code_with_direction_and_name(self) -> None:
+        root = self.copy_contract_files()
+        repo_path = root / 'packages/core/src/Infrastructure/Repositories/TaskRepository.php'
+        text = repo_path.read_text(encoding='utf-8')
+        repo_path.write_text(
+            text.replace("'multipart_conflict',", "'multipart_conflict',\n        'invented_worker_code',"),
+            encoding='utf-8',
+        )
+        problems = error_contracts.check(root)
+        self.assertTrue(
+            any('rust_to_php' in p and 'invented_worker_code' in p for p in problems),
+            problems,
+        )
 
 
 if __name__ == '__main__':
