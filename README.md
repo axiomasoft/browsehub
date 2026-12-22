@@ -61,8 +61,11 @@ Locally, with PHP 8.4 (`bin/php84`), a PostgreSQL test database (`PGSQL_*` varia
 Rust toolchain from `worker/rust-toolchain.toml`:
 
 ```sh
-make quality          # Composer, Pint, PHPStan, Rector, Packman gates, leak/env gates, CI contract
-make test             # Rust tests and lint, extension tests, PHP unit tests, gates
+npm ci --ignore-scripts # pinned ESLint tooling for the MV3 extension (not packaged in .crx)
+make ext-lint         # recursive node --check and ESLint over worker/extension and worker/tests
+make ext-test         # auto-discovered *.test.mjs suites under worker/tests
+make quality          # Composer, Pint, PHPStan, Rector, Packman gates, leak/env gates, ext-lint, CI contract
+make test             # Rust tests and lint, extension lint and tests, PHP unit tests, gates
 make php-test-pg      # PostgreSQL suites
 make coverage-floors  # full suite with pcov, then the floors in tests/coverage-floors.json
 make ci-lint          # CI contract, actionlint and zizmor (offline)

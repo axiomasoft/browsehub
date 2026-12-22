@@ -536,7 +536,6 @@ export async function runTier1Download(job, deps = {}) {
     } catch (err) {
         if (!ingestAborted && !skipAbortOnExit) {
             await abortIngest(upload, err?.errorCode || err?.message || 'download_failed', fetchFn);
-            ingestAborted = true;
         }
         const errorCode = err instanceof DownloadError ? err.errorCode : 'source_unavailable';
         const httpStatus = err instanceof DownloadError ? err.httpStatus : null;
@@ -565,19 +564,25 @@ export async function runTier1Download(job, deps = {}) {
     }
 }
 
+export function handleOffscreenMessage(message, deps = {}) {
+    if (!message || message.target !== 'offscreen') return null;
+    if (message.type === 'START_DOWNLOAD' && message.job) {
+        const runPromise = runTier1Download(message.job, deps).catch(() => {});
+        return { ok: true, runPromise };
+    }
+    if (message.type === 'ABORT_DOWNLOAD' && message.job_id) {
+        const ctrl = activeControllers.get(message.job_id);
+        if (ctrl) ctrl.abort();
+        return { ok: true, aborted: Boolean(ctrl) };
+    }
+    return null;
+}
+
 if (typeof document !== 'undefined' && typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-        if (!message || message.target !== 'offscreen') return false;
-        if (message.type === 'START_DOWNLOAD' && message.job) {
-            runTier1Download(message.job).catch(() => {});
-            sendResponse({ ok: true });
-            return false;
-        }
-        if (message.type === 'ABORT_DOWNLOAD' && message.job_id) {
-            const ctrl = activeControllers.get(message.job_id);
-            if (ctrl) ctrl.abort();
-            sendResponse({ ok: true });
-            return false;
+        const handled = handleOffscreenMessage(message);
+        if (handled) {
+            sendResponse({ ok: handled.ok });
         }
         return false;
     });

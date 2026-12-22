@@ -1,4 +1,4 @@
-.PHONY: leak-gate env-grep rust-test rust-clippy rust-fmt rust-deny rust-machete rust-quality ext-test lint lint-check analyse refactor-check gate php-api error-codes config-schema php-test php-test-pg ci-contract ci-lint coverage-floors quality test
+.PHONY: leak-gate env-grep rust-test rust-clippy rust-fmt rust-deny rust-machete rust-quality ext-lint ext-test lint lint-check analyse refactor-check gate php-api error-codes config-schema php-test php-test-pg ci-contract ci-lint coverage-floors quality test
 
 leak-gate:
 	python3 scripts/check-domain-leaks.py
@@ -28,8 +28,17 @@ rust-machete:
 
 rust-quality: rust-fmt rust-clippy rust-deny rust-machete
 
+ext-lint:
+	@set -eu; \
+	for file in $$(find worker/extension worker/tests -type f \( -name '*.js' -o -name '*.mjs' \) | sort); do \
+		node --check "$$file"; \
+	done
+	./node_modules/.bin/eslint worker/extension worker/tests
+
 ext-test:
-	node --test worker/tests/extension-download-utils.test.mjs
+	@set -eu; \
+	files=$$(find worker/tests -type f -name '*.test.mjs' | sort); \
+	test -n "$$files" && node --test $$files
 
 lint:
 	./bin/php84 vendor/bin/pint
@@ -90,6 +99,7 @@ quality:
 	$(MAKE) config-schema
 	$(MAKE) leak-gate
 	$(MAKE) env-grep
+	$(MAKE) ext-lint
 	$(MAKE) ci-contract
 
-test: rust-test rust-quality ext-test php-test leak-gate env-grep
+test: rust-test rust-quality ext-lint ext-test php-test leak-gate env-grep
