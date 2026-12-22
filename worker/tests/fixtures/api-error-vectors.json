@@ -1,0 +1,639 @@
+{
+  "schema_version": 1,
+  "direction": "php_to_rust",
+  "codeless_responses": [
+    {
+      "status": 401,
+      "error": "Unauthorized workstation.",
+      "worker_action": "stop_attempt",
+      "upload_failure": "lease_lost"
+    },
+    {
+      "status": 403,
+      "error": "Task belongs to another workstation or profile.",
+      "worker_action": "fail_permanent",
+      "upload_failure": "lease_rejected"
+    },
+    {
+      "status": 404,
+      "error": "Task not found.",
+      "worker_action": "fail_permanent",
+      "upload_failure": "lease_rejected"
+    }
+  ],
+  "extensible_validator_policy": {
+    "code_format_regex": "^[a-z0-9_.-]{1,64}$",
+    "status": 422,
+    "unknown_code_upload_failure": "transient",
+    "unknown_code_worker_action": "requeue_task"
+  },
+  "standard_codes": [
+    {
+      "code": "challenge_blocked",
+      "status": 422,
+      "retryable": true,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "challenge_blocked"
+    },
+    {
+      "code": "challenge_or_html_payload",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "unexpected_html"
+    },
+    {
+      "code": "upstream_error_page",
+      "status": 422,
+      "retryable": true,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "upstream_error_page"
+    },
+    {
+      "code": "upstream_empty_body",
+      "status": 422,
+      "retryable": true,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "empty_body"
+    },
+    {
+      "code": "lease_superseded",
+      "status": 409,
+      "retryable": false,
+      "category": "conflict",
+      "scope": "task_api",
+      "worker_action": "stop_attempt",
+      "upload_failure": "lease_lost"
+    },
+    {
+      "code": "upload_in_progress",
+      "status": 409,
+      "retryable": true,
+      "category": "conflict",
+      "scope": "task_api",
+      "worker_action": "yield_active_upload",
+      "upload_failure": "upload_in_progress"
+    },
+    {
+      "code": "payload_too_large",
+      "status": 413,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "fail_permanent",
+      "upload_failure": "too_large"
+    },
+    {
+      "code": "sha256_mismatch",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "transient"
+    },
+    {
+      "code": "workstation_disabled",
+      "status": 403,
+      "retryable": false,
+      "category": "authorization",
+      "scope": "control_plane",
+      "worker_action": "fail_permanent",
+      "upload_failure": "lease_rejected"
+    },
+    {
+      "code": "protocol_unsupported",
+      "status": 426,
+      "retryable": false,
+      "category": "validation",
+      "scope": "control_plane",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "secret_unavailable",
+      "status": 503,
+      "retryable": true,
+      "category": "unavailable",
+      "scope": "proxy",
+      "worker_action": "requeue_task",
+      "upload_failure": "transient"
+    },
+    {
+      "code": "secret_missing",
+      "status": 503,
+      "retryable": false,
+      "category": "unavailable",
+      "scope": "proxy",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_lease_attempt",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_content_type",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_sha256_header",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_transfer_mode",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_profile_name",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "length_required",
+      "status": 411,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_content_length",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_filename_header",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "stream_unavailable",
+      "status": 422,
+      "retryable": true,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "transient"
+    },
+    {
+      "code": "multipart_disabled",
+      "status": 404,
+      "retryable": false,
+      "category": "not_found",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "invalid_part_count",
+      "status": 422,
+      "retryable": false,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "abort_protocol_error",
+      "upload_failure": "invalid_request"
+    },
+    {
+      "code": "multipart_conflict",
+      "status": 409,
+      "retryable": false,
+      "category": "conflict",
+      "scope": "task_api",
+      "worker_action": "fail_permanent",
+      "upload_failure": "multipart_conflict"
+    },
+    {
+      "code": "multipart_not_found",
+      "status": 404,
+      "retryable": true,
+      "category": "not_found",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "multipart_not_found"
+    },
+    {
+      "code": "multipart_incomplete",
+      "status": 422,
+      "retryable": true,
+      "category": "validation",
+      "scope": "task_api",
+      "worker_action": "requeue_task",
+      "upload_failure": "multipart_incomplete"
+    }
+  ],
+  "vectors": [
+    {
+      "name": "conflict_lease_superseded",
+      "status": 409,
+      "body": "{\"error\":\"Task lease superseded or inactive.\",\"code\":\"lease_superseded\"}",
+      "expected_code": "lease_superseded",
+      "expected_failure": "lease_lost",
+      "expected_action": "stop_attempt",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "conflict_upload_in_progress",
+      "status": 409,
+      "body": "{\"error\":\"Another upload is already in progress for this task.\",\"code\":\"upload_in_progress\"}",
+      "expected_code": "upload_in_progress",
+      "expected_failure": "upload_in_progress",
+      "expected_action": "yield_active_upload",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "conflict_multipart_conflict",
+      "status": 409,
+      "body": "{\"error\":\"Multipart session parameters changed.\",\"code\":\"multipart_conflict\"}",
+      "expected_code": "multipart_conflict",
+      "expected_failure": "multipart_conflict",
+      "expected_action": "fail_permanent",
+      "expected_report_code": "multipart_conflict",
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_lease_attempt",
+      "status": 422,
+      "body": "{\"error\":\"Valid positive X-BrowseHub-Lease-Attempt header is required.\",\"code\":\"invalid_lease_attempt\"}",
+      "expected_code": "invalid_lease_attempt",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "multipart_not_found",
+      "status": 404,
+      "body": "{\"error\":\"Multipart session not found.\",\"code\":\"multipart_not_found\"}",
+      "expected_code": "multipart_not_found",
+      "expected_failure": "multipart_not_found",
+      "expected_action": "requeue_task",
+      "expected_report_code": "multipart_not_found",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "multipart_incomplete",
+      "status": 422,
+      "body": "{\"error\":\"Multipart upload is incomplete.\",\"code\":\"multipart_incomplete\"}",
+      "expected_code": "multipart_incomplete",
+      "expected_failure": "multipart_incomplete",
+      "expected_action": "requeue_task",
+      "expected_report_code": "multipart_incomplete",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "payload_too_large",
+      "status": 413,
+      "body": "{\"error\":\"Payload exceeds max_bytes ceiling.\",\"code\":\"payload_too_large\"}",
+      "expected_code": "payload_too_large",
+      "expected_failure": "too_large",
+      "expected_action": "fail_permanent",
+      "expected_report_code": "payload_too_large",
+      "expected_report_retryable": false
+    },
+    {
+      "name": "transient_503",
+      "status": 503,
+      "body": "{\"error\":\"Temporary spool unavailable.\"}",
+      "expected_code": null,
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "localized_text_ignored_when_code_present",
+      "status": 422,
+      "body": "{\"error\":\"Localized message mentioning html and antibot and challenge_blocked\",\"code\":\"sha256_mismatch\"}",
+      "expected_code": "sha256_mismatch",
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "localized_409_text_does_not_override_upload_in_progress",
+      "status": 409,
+      "body": "{\"error\":\"lease_superseded wording inside localized message\",\"code\":\"upload_in_progress\"}",
+      "expected_code": "upload_in_progress",
+      "expected_failure": "upload_in_progress",
+      "expected_action": "yield_active_upload",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "malformed_html_502",
+      "status": 502,
+      "body": "<html><body>502 Bad Gateway</body></html>",
+      "expected_code": null,
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "truncated_json_409",
+      "status": 409,
+      "body": "{\"error\":\"broken",
+      "expected_code": null,
+      "expected_failure": "lease_lost",
+      "expected_action": "stop_attempt",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "plain_text_503",
+      "status": 503,
+      "body": "service temporarily unavailable",
+      "expected_code": null,
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "legacy_codeless_401",
+      "status": 401,
+      "body": "{\"error\":\"Unauthorized workstation.\"}",
+      "expected_code": null,
+      "expected_failure": "lease_lost",
+      "expected_action": "stop_attempt",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "legacy_codeless_403",
+      "status": 403,
+      "body": "{\"error\":\"Task belongs to another workstation or profile.\"}",
+      "expected_code": null,
+      "expected_failure": "lease_rejected",
+      "expected_action": "fail_permanent",
+      "expected_report_code": "lease_superseded",
+      "expected_report_retryable": false
+    },
+    {
+      "name": "legacy_codeless_404",
+      "status": 404,
+      "body": "{\"error\":\"Task not found.\"}",
+      "expected_code": null,
+      "expected_failure": "lease_rejected",
+      "expected_action": "fail_permanent",
+      "expected_report_code": "lease_superseded",
+      "expected_report_retryable": false
+    },
+    {
+      "name": "legacy_codeless_409",
+      "status": 409,
+      "body": "{\"error\":\"Task lease superseded.\"}",
+      "expected_code": null,
+      "expected_failure": "lease_lost",
+      "expected_action": "stop_attempt",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "unknown_future_conflict_409",
+      "status": 409,
+      "body": "{\"error\":\"Future conflict reason\",\"code\":\"future_conflict\"}",
+      "expected_code": "future_conflict",
+      "expected_failure": "lease_lost",
+      "expected_action": "stop_attempt",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "unknown_extensible_validator_422",
+      "status": 422,
+      "body": "{\"error\":\"Custom validator html antibot hint\",\"code\":\"custom_waf_block\"}",
+      "expected_code": "custom_waf_block",
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "secret_redaction_in_error_detail",
+      "status": 503,
+      "body": "{\"error\":\"Upstream failed with Bearer super-secret-token and token=abc123\",\"code\":\"secret_unavailable\"}",
+      "expected_code": "secret_unavailable",
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true,
+      "forbidden_detail_substrings": ["super-secret-token", "abc123"]
+    },
+    {
+      "name": "challenge_blocked_422",
+      "status": 422,
+      "body": "{\"error\":\"Target blocked by challenge gate.\",\"code\":\"challenge_blocked\"}",
+      "expected_code": "challenge_blocked",
+      "expected_failure": "challenge_blocked",
+      "expected_action": "requeue_task",
+      "expected_report_code": "challenge_blocked",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "upstream_error_page_422",
+      "status": 422,
+      "body": "{\"error\":\"Upstream error page rejected.\",\"code\":\"upstream_error_page\"}",
+      "expected_code": "upstream_error_page",
+      "expected_failure": "upstream_error_page",
+      "expected_action": "requeue_task",
+      "expected_report_code": "upstream_error_page",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "upstream_empty_body_422",
+      "status": 422,
+      "body": "{\"error\":\"Empty upload payload.\",\"code\":\"upstream_empty_body\"}",
+      "expected_code": "upstream_empty_body",
+      "expected_failure": "empty_body",
+      "expected_action": "requeue_task",
+      "expected_report_code": "upstream_empty_body",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "challenge_or_html_payload_422",
+      "status": 422,
+      "body": "{\"error\":\"Challenge or unexpected HTML payload rejected.\",\"code\":\"challenge_or_html_payload\"}",
+      "expected_code": "challenge_or_html_payload",
+      "expected_failure": "unexpected_html",
+      "expected_action": "requeue_task",
+      "expected_report_code": "challenge_or_html_payload",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "workstation_disabled_403",
+      "status": 403,
+      "body": "{\"error\":\"Workstation is disabled.\",\"code\":\"workstation_disabled\"}",
+      "expected_code": "workstation_disabled",
+      "expected_failure": "lease_rejected",
+      "expected_action": "fail_permanent",
+      "expected_report_code": "lease_superseded",
+      "expected_report_retryable": false
+    },
+    {
+      "name": "protocol_unsupported_426",
+      "status": 426,
+      "body": "{\"error\":\"Unsupported BrowseHub protocol version.\",\"code\":\"protocol_unsupported\"}",
+      "expected_code": "protocol_unsupported",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "secret_missing_503",
+      "status": 503,
+      "body": "{\"error\":\"Proxy credential secret missing.\",\"code\":\"secret_missing\"}",
+      "expected_code": "secret_missing",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "length_required_411",
+      "status": 411,
+      "body": "{\"error\":\"Content-Length header is required.\",\"code\":\"length_required\"}",
+      "expected_code": "length_required",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "stream_unavailable_422",
+      "status": 422,
+      "body": "{\"error\":\"Request input stream unavailable.\",\"code\":\"stream_unavailable\"}",
+      "expected_code": "stream_unavailable",
+      "expected_failure": "transient",
+      "expected_action": "requeue_task",
+      "expected_report_code": "source_unavailable",
+      "expected_report_retryable": true
+    },
+    {
+      "name": "multipart_disabled_404",
+      "status": 404,
+      "body": "{\"error\":\"Direct multipart uploads are disabled.\",\"code\":\"multipart_disabled\"}",
+      "expected_code": "multipart_disabled",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_part_count_422",
+      "status": 422,
+      "body": "{\"error\":\"Unexpected multipart part count.\",\"code\":\"invalid_part_count\"}",
+      "expected_code": "invalid_part_count",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_content_type_422",
+      "status": 422,
+      "body": "{\"error\":\"Content-Type must be application/octet-stream.\",\"code\":\"invalid_content_type\"}",
+      "expected_code": "invalid_content_type",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_sha256_header_422",
+      "status": 422,
+      "body": "{\"error\":\"Valid lowercase X-Content-SHA256 header is required.\",\"code\":\"invalid_sha256_header\"}",
+      "expected_code": "invalid_sha256_header",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_transfer_mode_422",
+      "status": 422,
+      "body": "{\"error\":\"Invalid X-Transfer-Mode header.\",\"code\":\"invalid_transfer_mode\"}",
+      "expected_code": "invalid_transfer_mode",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_profile_name_422",
+      "status": 422,
+      "body": "{\"error\":\"Valid X-Profile-Name header is required.\",\"code\":\"invalid_profile_name\"}",
+      "expected_code": "invalid_profile_name",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_content_length_422",
+      "status": 422,
+      "body": "{\"error\":\"Invalid Content-Length header.\",\"code\":\"invalid_content_length\"}",
+      "expected_code": "invalid_content_length",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    },
+    {
+      "name": "invalid_filename_header_422",
+      "status": 422,
+      "body": "{\"error\":\"Invalid X-Filename-Base64 header.\",\"code\":\"invalid_filename_header\"}",
+      "expected_code": "invalid_filename_header",
+      "expected_failure": "invalid_request",
+      "expected_action": "abort_protocol_error",
+      "expected_report_code": null,
+      "expected_report_retryable": false
+    }
+  ]
+}

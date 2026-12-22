@@ -12,12 +12,16 @@ use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
 use BrowseHub\Core\Tests\CoreTestCase;
 use BrowseHub\Domain\Dto\RouteDescriptor;
+use BrowseHub\Domain\Enums\TransferMode;
 use BrowseHub\Errors\BrowseHubErrorCode;
 use BrowseHub\Infrastructure\Challenges\ConfigChallengeProfileProvider;
 use BrowseHub\Infrastructure\Repositories\WorkstationRepository;
+use BrowseHub\Laravel\Http\Controllers\TaskController;
 use Illuminate\Database\Connection;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\SQLiteConnection;
+use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Psr\Log\NullLogger;
 
@@ -161,7 +165,7 @@ it('routes workAvailable across assigned route_pool_key and route_ref bindings',
     expect($capturedOutbox)->toHaveCount(1);
 });
 
-it('enforces UploadLockGuard advisory locking on pgsql connections and no-op otherwise', function (): void {
+it('enforces UploadLockGuard table-backed locking on pgsql connections and no-op otherwise', function (): void {
     $nonPg = Mockery::mock(ConnectionInterface::class);
     $guardNonPg = new UploadLockGuard($nonPg, new LocksOptions(uploadPrefix: 'browsehub.test:'));
     expect($guardNonPg->tryAcquire('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'))->toBeTrue();
@@ -169,16 +173,13 @@ it('enforces UploadLockGuard advisory locking on pgsql connections and no-op oth
 
     $pgConn = Mockery::mock(Connection::class);
     $pgConn->shouldReceive('getDriverName')->andReturn('pgsql');
+    $pgConn->shouldReceive('getTablePrefix')->andReturn('');
     $pgConn->shouldReceive('selectOne')
-        ->with('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired', ['browsehub.test:task-1'], false)
+        ->with(Mockery::on(static fn (string $sql): bool => str_contains($sql, 'bh_task_upload_locks') && str_contains($sql, 'ON CONFLICT (task_id)')), Mockery::type('array'), false)
         ->once()
-        ->andReturn((object) ['acquired' => false]);
-    $pgConn->shouldReceive('select')
-        ->with('SELECT pg_advisory_unlock(hashtextextended(?, 0))', ['browsehub.test:task-1'], false)
-        ->once()
-        ->andReturn([]);
+        ->andReturn(null);
 
-    $guardPg = new UploadLockGuard($pgConn, new LocksOptions(uploadPrefix: 'browsehub.test:'));
+    $guardPg = new UploadLockGuard($pgConn, new LocksOptions(uploadPrefix: 'browsehub.test:', uploadLockTtlSeconds: 90));
     expect($guardPg->tryAcquire('task-1'))->toBeFalse();
     $guardPg->release('task-1');
 });
@@ -201,4 +202,202 @@ it('builds WorkstationSyncService generation descriptors and enforces monotonic 
         ->and($sync->compareGenerations('b1:r2:e3:c4', 'b2:r1:e1:c1'))->toBe(-1)
         ->and($sync->compareGenerations('b1:r2:e3:c4:unhealthy', 'b1:r2:e3:c4'))->toBe(0)
         ->and(fn () => app(TaskQueueService::class)->assertSafeOutboundUrl('http://0.0.0.0/test'))->toThrow(InvalidArgumentException::class);
+});
+
+it('keeps BrowseHubErrorCode, error-codes.json, and api-error-vectors.json completely synchronized', function (): void {
+    $catalogPath = dirname(__DIR__, 2).'/resources/contracts/error-codes.json';
+    $fixturePath = dirname(__DIR__, 4).'/worker/tests/fixtures/api-error-vectors.json';
+
+    expect(is_file($catalogPath))->toBeTrue()
+        ->and(is_file($fixturePath))->toBeTrue();
+
+    /** @var array{codes: list<array{code: string, status: int, retryable: bool, category: string}>} $catalog */
+    $catalog = json_decode((string) file_get_contents($catalogPath), true, 512, JSON_THROW_ON_ERROR);
+    /** @var array{direction: string, standard_codes: list<array{code: string, status: int, retryable: bool, category: string}>, vectors: list<array{name: string, status: int, body: string, expected_code: string|null}>} $fixture */
+    $fixture = json_decode((string) file_get_contents($fixturePath), true, 512, JSON_THROW_ON_ERROR);
+
+    expect($fixture['direction'])->toBe('php_to_rust');
+
+    $enumByWire = [];
+    foreach (BrowseHubErrorCode::cases() as $case) {
+        $enumByWire[$case->wireCode()] = [
+            'status' => $case->defaultStatus(),
+            'retryable' => $case->isRetryable(),
+            'category' => $case->category()->value,
+        ];
+        expect(BrowseHubErrorCode::fromWireCode($case->wireCode()))->toBe($case);
+    }
+    expect(BrowseHubErrorCode::fromWireCode('custom_waf_block'))->toBeNull();
+
+    $catalogByWire = [];
+    foreach ($catalog['codes'] as $entry) {
+        $wire = substr($entry['code'], strlen('browsehub.'));
+        $catalogByWire[$wire] = [
+            'status' => $entry['status'],
+            'retryable' => $entry['retryable'],
+            'category' => $entry['category'],
+        ];
+    }
+
+    $fixtureByWire = [];
+    foreach ($fixture['standard_codes'] as $entry) {
+        $fixtureByWire[$entry['code']] = [
+            'status' => $entry['status'],
+            'retryable' => $entry['retryable'],
+            'category' => $entry['category'],
+        ];
+    }
+
+    ksort($enumByWire);
+    ksort($catalogByWire);
+    ksort($fixtureByWire);
+
+    expect($catalogByWire)->toBe($enumByWire)
+        ->and($fixtureByWire)->toBe($enumByWire);
+
+    $vectorCodes = [];
+    foreach ($fixture['vectors'] as $vector) {
+        if ($vector['expected_code'] !== null) {
+            $vectorCodes[$vector['expected_code']] = true;
+        }
+    }
+
+    foreach (array_keys($enumByWire) as $wireCode) {
+        expect($vectorCodes)->toHaveKey($wireCode, "Missing fixture vector for standard code '{$wireCode}'");
+    }
+});
+
+it('emits structured BrowseHubErrorCode wire values for task API header and validation errors', function (): void {
+    $wsId = (string) Str::uuid();
+    $token = str_repeat('a', 64);
+    $tokenHash = hash('sha256', $token);
+
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $sqlite = new SQLiteConnection($pdo, ':memory:', '', ['name' => 'sqlite_hc']);
+    $this->app['db']->extend('sqlite_hc_driver', static fn (): SQLiteConnection => $sqlite);
+    config()->set('database.connections.sqlite_hc', [
+        'driver' => 'sqlite_hc_driver',
+        'database' => ':memory:',
+    ]);
+    $this->app['db']->purge('sqlite_hc');
+
+    $sqlite->statement(<<<'SQL'
+        CREATE TABLE bh_workstations (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            route_pool_key TEXT NULL
+        )
+    SQL);
+    $sqlite->table('bh_workstations')->insert([
+        'id' => $wsId,
+        'name' => 'ws-unit',
+        'token_hash' => $tokenHash,
+        'enabled' => 1,
+        'route_pool_key' => 'pool-alpha',
+    ]);
+
+    $provider = Mockery::mock(ProxyProvider::class);
+    $outbox = new ControlOutbox($sqlite, new CentrifugoOptions(pushEnabled: false), $provider);
+    $sync = new WorkstationSyncService(
+        db: $sqlite,
+        workstations: new WorkstationRepository($sqlite),
+        proxyProvider: $provider,
+        challengeProfiles: new ConfigChallengeProfileProvider(new ChallengeProfilesOptions),
+        outbox: $outbox,
+        logger: new NullLogger,
+    );
+    $this->app->instance(WorkstationSyncService::class, $sync);
+
+    $taskId = (string) Str::uuid();
+    $baseHeaders = [
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$token,
+    ];
+
+    $this->withHeaders($baseHeaders)
+        ->postJson("/api/browsehub/v1/tasks/{$taskId}/heartbeat", ['profile_name' => 'p01'])
+        ->assertStatus(422)
+        ->assertJsonPath('code', BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
+
+    $this->withHeaders($baseHeaders + ['Content-Type' => 'text/plain'])
+        ->call('POST', "/api/browsehub/v1/tasks/{$taskId}/upload", [], [], [], [
+            'HTTP_ACCEPT' => 'application/json',
+            'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+            'HTTP_AUTHORIZATION' => 'Bearer '.str_repeat('a', 64),
+            'CONTENT_TYPE' => 'text/plain',
+        ], 'x')
+        ->assertStatus(422)
+        ->assertJsonPath('code', BrowseHubErrorCode::InvalidContentType->wireCode());
+
+    $this->call('POST', "/api/browsehub/v1/tasks/{$taskId}/upload", [], [], [], [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.str_repeat('a', 64),
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'HTTP_X_CONTENT_SHA256' => 'BAD',
+    ], 'x')
+        ->assertStatus(422)
+        ->assertJsonPath('code', BrowseHubErrorCode::InvalidSha256Header->wireCode());
+
+    $this->call('POST', "/api/browsehub/v1/tasks/{$taskId}/upload", [], [], [], [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.str_repeat('a', 64),
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'HTTP_X_CONTENT_SHA256' => str_repeat('a', 64),
+        'HTTP_X_TRANSFER_MODE' => 'invalid_mode',
+    ], 'x')
+        ->assertStatus(422)
+        ->assertJsonPath('code', BrowseHubErrorCode::InvalidTransferMode->wireCode());
+
+    $this->call('POST', "/api/browsehub/v1/tasks/{$taskId}/upload", [], [], [], [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.str_repeat('a', 64),
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'HTTP_X_CONTENT_SHA256' => str_repeat('a', 64),
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
+        'HTTP_X_PROFILE_NAME' => 'INVALID PROFILE',
+    ], 'x')
+        ->assertStatus(422)
+        ->assertJsonPath('code', BrowseHubErrorCode::InvalidProfileName->wireCode());
+
+    $invalidLengthReq = Request::create("/api/browsehub/v1/tasks/{$taskId}/upload", 'POST', server: [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.$token,
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'HTTP_X_CONTENT_SHA256' => str_repeat('a', 64),
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
+        'HTTP_X_PROFILE_NAME' => 'p01',
+        'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
+        'CONTENT_LENGTH' => 'abc',
+    ], content: 'x');
+    $invalidLengthRes = $this->app->make(TaskController::class)->upload($invalidLengthReq, $taskId);
+    expect($invalidLengthRes->getStatusCode())->toBe(422)
+        ->and($invalidLengthRes->getData(true))->toHaveKey('code', BrowseHubErrorCode::InvalidContentLength->wireCode());
+
+    $this->call('POST', "/api/browsehub/v1/tasks/{$taskId}/upload", [], [], [], [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.str_repeat('a', 64),
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'HTTP_X_CONTENT_SHA256' => str_repeat('a', 64),
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
+        'HTTP_X_PROFILE_NAME' => 'p01',
+        'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
+        'CONTENT_LENGTH' => '1',
+        'HTTP_X_FILENAME_BASE64' => '%%%not-base64%%%',
+    ], 'x')
+        ->assertStatus(422)
+        ->assertJsonPath('code', BrowseHubErrorCode::InvalidFilenameHeader->wireCode());
+
+    $this->withHeaders($baseHeaders)
+        ->postJson("/api/browsehub/v1/tasks/{$taskId}/multipart/start", [])
+        ->assertStatus(404)
+        ->assertJsonPath('code', BrowseHubErrorCode::MultipartDisabled->wireCode());
 });

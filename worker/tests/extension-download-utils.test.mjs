@@ -18,7 +18,6 @@ import {
     isTier2DangerSafe,
     normalizeProgressControlReply,
     parseContentDispositionFilename,
-    sanitizeBasename,
     validateContentRange,
     verdictToErrorCode,
 } from '../extension/download-utils.mjs';

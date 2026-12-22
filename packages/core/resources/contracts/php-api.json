@@ -1024,6 +1024,15 @@
                             "optional": false,
                             "default": null,
                             "flags": 0
+                        },
+                        {
+                            "name": "uploadOperationId",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
                         }
                     ],
                     "return": "array",
@@ -1163,6 +1172,15 @@
                             "variadic": false,
                             "optional": false,
                             "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "uploadOperationId",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
                             "flags": 0
                         }
                     ],
@@ -1321,6 +1339,82 @@
                     "return": null,
                     "doc": []
                 },
+                "acquire": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "taskId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "workstationId",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
+                        },
+                        {
+                            "name": "profileName",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
+                        },
+                        {
+                            "name": "leaseAttempt",
+                            "type": "?int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
+                        },
+                        {
+                            "name": "ttlSeconds",
+                            "type": "?int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
+                        }
+                    ],
+                    "return": "?BrowseHub\\Domain\\Dto\\UploadLockClaim",
+                    "doc": []
+                },
+                "isOwnedBy": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "claim",
+                            "type": "BrowseHub\\Domain\\Dto\\UploadLockClaim",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "bool",
+                    "doc": []
+                },
                 "release": {
                     "visibility": "public",
                     "static": false,
@@ -1339,6 +1433,111 @@
                         }
                     ],
                     "return": "void",
+                    "doc": []
+                },
+                "releaseClaim": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "claim",
+                            "type": "BrowseHub\\Domain\\Dto\\UploadLockClaim",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "bool",
+                    "doc": []
+                },
+                "renew": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "claim",
+                            "type": "BrowseHub\\Domain\\Dto\\UploadLockClaim",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "ttlSeconds",
+                            "type": "?int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
+                        }
+                    ],
+                    "return": "bool",
+                    "doc": []
+                },
+                "renewForLease": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "taskId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "workstationId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "profileName",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "leaseAttempt",
+                            "type": "int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "ttlSeconds",
+                            "type": "?int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
+                        }
+                    ],
+                    "return": "bool",
                     "doc": []
                 },
                 "tryAcquire": {
@@ -1799,6 +1998,15 @@
                             "variadic": false,
                             "optional": true,
                             "default": "'browsehub.task_upload:'",
+                            "flags": 1
+                        },
+                        {
+                            "name": "uploadLockTtlSeconds",
+                            "type": "int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "120",
                             "flags": 1
                         }
                     ],
@@ -5117,6 +5325,248 @@
             "enum_backing": null,
             "enum_cases": []
         },
+        "BrowseHub\\Domain\\Dto\\TaskFailureResult": {
+            "kind": "class",
+            "layer": "api",
+            "since": "1.0",
+            "final": true,
+            "readonly": true,
+            "abstract": false,
+            "extends": [],
+            "implements": [],
+            "uses": [],
+            "doc": [],
+            "methods": {
+                "failed": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "attempts",
+                            "type": "int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "self",
+                    "doc": []
+                },
+                "forbidden": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "self",
+                    "doc": []
+                },
+                "isTransitioned": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "bool",
+                    "doc": []
+                },
+                "leaseSuperseded": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "self",
+                    "doc": []
+                },
+                "notFound": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "self",
+                    "doc": []
+                },
+                "requeued": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "attempts",
+                            "type": "int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "self",
+                    "doc": []
+                },
+                "toArray": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "array",
+                    "doc": []
+                },
+                "transitionedAttempts": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "int",
+                    "doc": []
+                },
+                "transitionedStatus": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "BrowseHub\\Domain\\Enums\\TaskStatus",
+                    "doc": []
+                }
+            },
+            "properties": {
+                "attempts": {
+                    "flags": 1,
+                    "type": "?int",
+                    "readonly": true,
+                    "visibility": "public",
+                    "static": false,
+                    "default": null,
+                    "doc": [],
+                    "hooks": []
+                },
+                "outcome": {
+                    "flags": 1,
+                    "type": "BrowseHub\\Domain\\Enums\\TaskFailureOutcome",
+                    "readonly": true,
+                    "visibility": "public",
+                    "static": false,
+                    "default": null,
+                    "doc": [],
+                    "hooks": []
+                },
+                "status": {
+                    "flags": 1,
+                    "type": "?BrowseHub\\Domain\\Enums\\TaskStatus",
+                    "readonly": true,
+                    "visibility": "public",
+                    "static": false,
+                    "default": null,
+                    "doc": [],
+                    "hooks": []
+                }
+            },
+            "constants": [],
+            "enum_backing": null,
+            "enum_cases": []
+        },
+        "BrowseHub\\Domain\\Dto\\UploadLockClaim": {
+            "kind": "class",
+            "layer": "api",
+            "since": "1.0",
+            "final": true,
+            "readonly": true,
+            "abstract": false,
+            "extends": [],
+            "implements": [],
+            "uses": [],
+            "doc": [],
+            "methods": {
+                "__construct": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "taskId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 1
+                        },
+                        {
+                            "name": "operationId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 1
+                        },
+                        {
+                            "name": "workstationId",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 1
+                        },
+                        {
+                            "name": "profileName",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 1
+                        },
+                        {
+                            "name": "leaseAttempt",
+                            "type": "?int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 1
+                        },
+                        {
+                            "name": "ttlSeconds",
+                            "type": "int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 1
+                        }
+                    ],
+                    "return": null,
+                    "doc": []
+                }
+            },
+            "properties": {},
+            "constants": [],
+            "enum_backing": null,
+            "enum_cases": []
+        },
         "BrowseHub\\Domain\\Dto\\UpstreamResolutionResult": {
             "kind": "class",
             "layer": "api",
@@ -5372,6 +5822,55 @@
                 }
             ]
         },
+        "BrowseHub\\Domain\\Enums\\TaskFailureOutcome": {
+            "kind": "enum",
+            "layer": "api",
+            "since": "1.0",
+            "final": true,
+            "readonly": false,
+            "abstract": false,
+            "extends": [],
+            "implements": [],
+            "uses": [],
+            "doc": [],
+            "methods": {
+                "isTransitioned": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "bool",
+                    "doc": []
+                }
+            },
+            "properties": {},
+            "constants": [],
+            "enum_backing": "string",
+            "enum_cases": [
+                {
+                    "name": "Requeued",
+                    "value": "'requeued'"
+                },
+                {
+                    "name": "Failed",
+                    "value": "'failed'"
+                },
+                {
+                    "name": "NotFound",
+                    "value": "'not_found'"
+                },
+                {
+                    "name": "Forbidden",
+                    "value": "'forbidden'"
+                },
+                {
+                    "name": "LeaseSuperseded",
+                    "value": "'lease_superseded'"
+                }
+            ]
+        },
         "BrowseHub\\Domain\\Enums\\TaskStatus": {
             "kind": "enum",
             "layer": "api",
@@ -5524,6 +6023,26 @@
                     "return": "array",
                     "doc": []
                 },
+                "fromWireCode": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "wireCode",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "?self",
+                    "doc": []
+                },
                 "isRetryable": {
                     "visibility": "public",
                     "static": false,
@@ -5616,6 +6135,62 @@
                 {
                     "name": "SecretMissing",
                     "value": "'browsehub.secret_missing'"
+                },
+                {
+                    "name": "InvalidLeaseAttempt",
+                    "value": "'browsehub.invalid_lease_attempt'"
+                },
+                {
+                    "name": "InvalidContentType",
+                    "value": "'browsehub.invalid_content_type'"
+                },
+                {
+                    "name": "InvalidSha256Header",
+                    "value": "'browsehub.invalid_sha256_header'"
+                },
+                {
+                    "name": "InvalidTransferMode",
+                    "value": "'browsehub.invalid_transfer_mode'"
+                },
+                {
+                    "name": "InvalidProfileName",
+                    "value": "'browsehub.invalid_profile_name'"
+                },
+                {
+                    "name": "LengthRequired",
+                    "value": "'browsehub.length_required'"
+                },
+                {
+                    "name": "InvalidContentLength",
+                    "value": "'browsehub.invalid_content_length'"
+                },
+                {
+                    "name": "InvalidFilenameHeader",
+                    "value": "'browsehub.invalid_filename_header'"
+                },
+                {
+                    "name": "StreamUnavailable",
+                    "value": "'browsehub.stream_unavailable'"
+                },
+                {
+                    "name": "MultipartDisabled",
+                    "value": "'browsehub.multipart_disabled'"
+                },
+                {
+                    "name": "InvalidPartCount",
+                    "value": "'browsehub.invalid_part_count'"
+                },
+                {
+                    "name": "MultipartConflict",
+                    "value": "'browsehub.multipart_conflict'"
+                },
+                {
+                    "name": "MultipartNotFound",
+                    "value": "'browsehub.multipart_not_found'"
+                },
+                {
+                    "name": "MultipartIncomplete",
+                    "value": "'browsehub.multipart_incomplete'"
                 }
             ]
         },
@@ -7039,6 +7614,35 @@
                     "return": "?BrowseHub\\Infrastructure\\Eloquent\\Task",
                     "doc": []
                 },
+                "isUploadLockHeldByOther": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "taskId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "uploadOperationId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "bool",
+                    "doc": []
+                },
                 "markConsumedLocked": {
                     "visibility": "public",
                     "static": false,
@@ -7202,6 +7806,15 @@
                             "optional": true,
                             "default": "false",
                             "flags": 0
+                        },
+                        {
+                            "name": "uploadOperationId",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
+                            "flags": 0
                         }
                     ],
                     "return": "array",
@@ -7234,6 +7847,80 @@
                         }
                     ],
                     "return": "int",
+                    "doc": []
+                },
+                "recordFailure": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "taskId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "workstationId",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "profileName",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "leaseAttempt",
+                            "type": "int",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "errorCode",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "detail",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "retryable",
+                            "type": "bool",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "BrowseHub\\Domain\\Dto\\TaskFailureResult",
                     "doc": []
                 },
                 "renewLease": {
@@ -7389,6 +8076,15 @@
                             "variadic": false,
                             "optional": false,
                             "default": null,
+                            "flags": 0
+                        },
+                        {
+                            "name": "uploadOperationId",
+                            "type": "?string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": true,
+                            "default": "null",
                             "flags": 0
                         }
                     ],

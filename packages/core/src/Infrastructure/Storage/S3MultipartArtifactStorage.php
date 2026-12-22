@@ -16,6 +16,7 @@ use DomainException;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Filesystem\FilesystemManager;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Override;
 use Packman\Attributes\Api;
@@ -252,7 +253,7 @@ final readonly class S3MultipartArtifactStorage implements MultipartArtifactStor
         $this->verifyStagedDigest($adapter, $completed, $sha256, $bytes);
 
         $bucket = $this->bucket($adapter);
-        $targetKey = sprintf('%s/committed/%s/%s', $this->options->stagingPrefix, $task->id, $sha256);
+        $targetKey = sprintf('%s/committed/%s/%s/%s', $this->options->stagingPrefix, $task->id, (string) Str::uuid(), $sha256);
         $source = implode('/', array_map(rawurlencode(...), explode('/', $bucket.'/'.$adapter->path($completed->key))));
 
         $this->execute($adapter, 'CopyObject', $targetKey, [

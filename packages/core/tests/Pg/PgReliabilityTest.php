@@ -9,8 +9,10 @@ use BrowseHub\Application\Tasks\UploadLockGuard;
 use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
+use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
 use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Core\Tests\Support\PgTestCase;
+use BrowseHub\Domain\Dto\CompletedMultipart;
 use BrowseHub\Domain\Dto\EnqueueTaskRequest;
 use BrowseHub\Domain\Dto\RouteDescriptor;
 use BrowseHub\Domain\Dto\StagedArtifact;
@@ -18,6 +20,7 @@ use BrowseHub\Domain\Dto\StoredArtifact;
 use BrowseHub\Domain\Dto\UpstreamResolutionResult;
 use BrowseHub\Domain\Enums\OperationKind;
 use BrowseHub\Domain\Enums\TaskStatus;
+use BrowseHub\Errors\BrowseHubErrorCode;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
 use Illuminate\Database\Connection;
@@ -183,27 +186,40 @@ it('takes the upload lock on the write connection of a read/write split', functi
     ]);
     $split = $this->app['db']->connection('pgsql_split');
     expect($split)->toBeInstanceOf(Connection::class);
+    $split->statement('SET search_path TO '.$this->fixtureSchema);
 
-    $guard = new UploadLockGuard($split, new LocksOptions);
+    $guard = new UploadLockGuard($split, new LocksOptions(uploadLockTtlSeconds: 60));
     $taskId = (string) Str::uuid();
     $other = $this->connectionPdo('browsehub-upload-lock-peer');
-    $key = (new LocksOptions)->uploadPrefix.$taskId;
-    $peerTry = static function () use ($other, $key): bool {
-        $stmt = $other->prepare('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired');
-        $stmt->execute([$key]);
-        $acquired = (bool) $stmt->fetchColumn();
+    $peerAcquire = static function () use ($other, $taskId): bool {
+        $opId = (string) Str::uuid();
+        $stmt = $other->prepare(<<<'SQL'
+            INSERT INTO bh_task_upload_locks (task_id, operation_id, acquired_at, expires_at, updated_at)
+            VALUES (?, ?, clock_timestamp(), clock_timestamp() + interval '60 seconds', clock_timestamp())
+            ON CONFLICT (task_id) DO UPDATE SET
+                operation_id = EXCLUDED.operation_id,
+                acquired_at = clock_timestamp(),
+                expires_at = EXCLUDED.expires_at,
+                updated_at = clock_timestamp()
+            WHERE bh_task_upload_locks.expires_at <= clock_timestamp()
+            RETURNING operation_id
+        SQL);
+        $stmt->execute([$taskId, $opId]);
+        $acquired = $stmt->fetchColumn() === $opId;
         if ($acquired) {
-            $other->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([$key]);
+            $other->prepare('DELETE FROM bh_task_upload_locks WHERE task_id = ? AND operation_id = ?')->execute([$taskId, $opId]);
         }
 
         return $acquired;
     };
 
     try {
-        expect($guard->tryAcquire($taskId))->toBeTrue()
-            ->and($peerTry())->toBeFalse();
-        $guard->release($taskId);
-        expect($peerTry())->toBeTrue();
+        $claim = $guard->acquire($taskId);
+        expect($claim)->not->toBeNull()
+            ->and($guard->isOwnedBy($claim))->toBeTrue()
+            ->and($peerAcquire())->toBeFalse()
+            ->and($guard->releaseClaim($claim))->toBeTrue()
+            ->and($peerAcquire())->toBeTrue();
     } finally {
         $split->disconnect();
     }
@@ -377,4 +393,203 @@ it('retires pending and uploaded tasks but never a leased one', function (): voi
         ['consumer_ref' => 'retire-uploaded', 'status' => 'failed', 'error_code' => 'consumer_mismatch', 'artifact_ref' => null],
     ])->and($observer->events)->toContain('failed:retire-pending:consumer_mismatch', 'failed:retire-uploaded:consumer_mismatch')
         ->and($observer->events)->not->toContain('failed:retire-leased:consumer_mismatch');
+});
+
+it('enforces every worker-failure-codes.json vector and mixed-version compatibility rules on PG17', function (): void {
+    $fixturePath = dirname(__DIR__, 4).'/worker/tests/fixtures/worker-failure-codes.json';
+    expect(is_file($fixturePath))->toBeTrue();
+
+    /** @var array{direction: string, vectors: list<array{name: string, error_code: string, retryable: bool, attempt: int, max_attempts: int, expected_outcome: string, expected_status: string}>} $fixture */
+    $fixture = json_decode((string) file_get_contents($fixturePath), true, 512, JSON_THROW_ON_ERROR);
+    expect($fixture['direction'])->toBe('rust_to_php');
+
+    $repo = app(TaskRepository::class);
+    $queue = app(TaskQueueService::class);
+    $wsData = app(WorkstationSyncService::class)->registerWorkstation('ws-failure-codes', 'pool-alpha');
+    $ws = $wsData['workstation_id'];
+    $token = $wsData['token'];
+
+    foreach ($fixture['vectors'] as $idx => $vec) {
+        $key = sprintf('vec-%02d-%s', $idx, substr($vec['name'], 0, 24));
+        $task = $this->db->transaction(static fn () => $queue->enqueue(bhRequest($key, ['max_attempts' => $vec['max_attempts']]))->task);
+        $claimed = $repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+        expect($claimed?->id)->toBe($task->id);
+
+        if ($vec['attempt'] > 1) {
+            $this->db->table('bh_tasks')->where('id', $task->id)->update(['attempts' => $vec['attempt']]);
+        }
+
+        $result = $repo->markFailed(
+            taskId: $task->id,
+            workstationId: $ws,
+            profileName: 'p01',
+            leaseAttempt: $vec['attempt'],
+            errorCode: $vec['error_code'],
+            detail: 'fixture vector '.$vec['name'],
+            retryable: $vec['retryable'],
+        );
+
+        expect($result['outcome'])->toBe($vec['expected_outcome'], 'Vector outcome mismatch: '.$vec['name']);
+        $row = $this->db->table('bh_tasks')->where('id', $task->id)->first(['status', 'attempts', 'error_code', 'assigned_workstation_id']);
+        expect($row?->status)->toBe($vec['expected_status'], 'Vector status mismatch: '.$vec['name'])
+            ->and($row?->attempts)->toBe($vec['attempt'])
+            ->and($row?->error_code)->toBe($vec['error_code'])
+            ->and($row?->assigned_workstation_id)->toBeNull();
+
+        // Keep each vector isolated so a requeued task is not reclaimed by the next vector.
+        $this->db->table('bh_tasks')->where('id', $task->id)->update(['status' => TaskStatus::Failed->value]);
+    }
+
+    // Invalid format rejected with HTTP 422 without changing task state or owner.
+    $invalidTask = $this->db->transaction(static fn () => $queue->enqueue(bhRequest('invalid-format', ['max_attempts' => 2]))->task);
+    $claimedInvalid = $repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($claimedInvalid?->id)->toBe($invalidTask->id);
+
+    $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$token,
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$invalidTask->id}/fail", [
+        'profile_name' => 'p01',
+        'error_code' => 'INVALID CODE!',
+        'retryable' => true,
+    ])->assertStatus(422);
+
+    $untouched = $repo->findById($invalidTask->id);
+    expect($untouched?->status)->toBe(TaskStatus::Leased)
+        ->and($untouched?->assigned_workstation_id)->toBe($ws)
+        ->and($untouched?->attempts)->toBe(1);
+
+    // Late report from superseded attempt returns 409 lease_superseded and does not touch active attempt.
+    $this->db->table('bh_tasks')->where('id', $invalidTask->id)->update(['attempts' => 2]);
+    $this->withHeaders([
+        'Accept' => 'application/json',
+        'X-BrowseHub-Protocol' => '1',
+        'Authorization' => 'Bearer '.$token,
+        'X-BrowseHub-Lease-Attempt' => '1',
+    ])->postJson("/api/browsehub/v1/tasks/{$invalidTask->id}/fail", [
+        'profile_name' => 'p01',
+        'error_code' => 'http_503',
+        'retryable' => true,
+    ])->assertStatus(409)
+        ->assertJsonPath('code', BrowseHubErrorCode::LeaseSuperseded->wireCode());
+
+    $stillAttempt2 = $repo->findById($invalidTask->id);
+    expect($stillAttempt2?->status)->toBe(TaskStatus::Leased)
+        ->and($stillAttempt2?->attempts)->toBe(2)
+        ->and($stillAttempt2?->assigned_workstation_id)->toBe($ws);
+});
+
+it('notifies observer and aborts multipart staging at most once across retries, terminal failure, and late reports', function (): void {
+    $observer = bhRecordingObserver();
+    $aborted = [];
+    $deleted = [];
+    $mp = new class($aborted, $deleted) implements MultipartArtifactStorage
+    {
+        /** @param list<array{key: string, upload_id: string}> $aborted
+         * @param list<string> $deleted */
+        public function __construct(
+            private array &$aborted,
+            private array &$deleted,
+        ) {}
+
+        public function isEnabled(): bool
+        {
+            return true;
+        }
+
+        public function partSizeBytes(): int
+        {
+            return 8 * 1024 * 1024;
+        }
+
+        public function maxBytes(): int
+        {
+            return 256 * 1024 * 1024;
+        }
+
+        public function uploadTtlSeconds(): int
+        {
+            return 600;
+        }
+
+        public function start(string $stagingKey): string
+        {
+            return 'up-1';
+        }
+
+        public function signedParts(string $stagingKey, string $uploadId, int $bytes, array $checksums, int $expiresAt): array
+        {
+            return [];
+        }
+
+        public function completeStaging(string $stagingKey, string $uploadId, int $bytes, array $checksums): CompletedMultipart
+        {
+            throw new LogicException('Not used');
+        }
+
+        public function readPrefix(CompletedMultipart $completed, int $bytes = 8192): string
+        {
+            return '';
+        }
+
+        public function promoteStaged(Task $task, CompletedMultipart $completed, string $sha256, int $bytes, string $filename, string $mime, ?string $detectedExtension = null): StagedArtifact
+        {
+            throw new LogicException('Not used');
+        }
+
+        public function abort(string $stagingKey, string $uploadId): void
+        {
+            $this->aborted[] = ['key' => $stagingKey, 'upload_id' => $uploadId];
+        }
+
+        public function deleteStaging(string $stagingKey): void
+        {
+            $this->deleted[] = $stagingKey;
+        }
+    };
+
+    $repo = new TaskRepository(
+        db: $this->db,
+        tasksOptions: app(TasksOptions::class),
+        locksOptions: new LocksOptions,
+        outbox: app(ControlOutbox::class),
+        multipartStorage: $mp,
+        observer: $observer,
+    );
+    $ws = app(WorkstationSyncService::class)->registerWorkstation('ws-once', 'pool-alpha')['workstation_id'];
+    $task = $this->db->transaction(static fn () => app(TaskQueueService::class)->enqueue(bhRequest('once-task', ['max_attempts' => 2]))->task);
+
+    expect($repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->attempts)->toBe(1);
+    expect($repo->saveMultipartSession($task->id, $ws, 'p01', 1, ['key' => 'staging/mp-1', 'upload_id' => 'up-1']))->toBeTrue();
+
+    // Retryable failure on attempt 1 aborts staging once and does NOT emit onFailed.
+    $r1 = $repo->recordFailure($task->id, $ws, 'p01', 1, 'http_503', 'temp', true);
+    expect($r1->toArray())->toBe(['outcome' => 'requeued', 'status' => 'pending', 'attempts' => 1])
+        ->and($aborted)->toBe([['key' => 'staging/mp-1', 'upload_id' => 'up-1']])
+        ->and($observer->events)->not->toContain('failed:once-task:http_503');
+
+    // Attempt 2 starts a new multipart session; late attempt 1 report is ignored (no abort, no notify).
+    expect($repo->claimNext($ws, 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120)?->attempts)->toBe(2);
+    expect($repo->saveMultipartSession($task->id, $ws, 'p01', 2, ['key' => 'staging/mp-2', 'upload_id' => 'up-2']))->toBeTrue();
+
+    $late = $repo->recordFailure($task->id, $ws, 'p01', 1, 'http_404', 'late', false);
+    expect($late->toArray())->toBe(['outcome' => 'lease_superseded'])
+        ->and($aborted)->toHaveCount(1);
+
+    // Final failure on attempt 2 aborts mp-2 once and emits onFailed exactly once.
+    $r2 = $repo->recordFailure($task->id, $ws, 'p01', 2, 'http_503', 'exhausted', true);
+    expect($r2->toArray())->toBe(['outcome' => 'failed', 'status' => 'failed', 'attempts' => 2])
+        ->and($aborted)->toBe([
+            ['key' => 'staging/mp-1', 'upload_id' => 'up-1'],
+            ['key' => 'staging/mp-2', 'upload_id' => 'up-2'],
+        ])
+        ->and($observer->events)->toContain('failed:once-task:http_503');
+
+    // Duplicate terminal report does not notify or abort again.
+    $dup = $repo->recordFailure($task->id, $ws, 'p01', 2, 'http_503', 'dup', true);
+    expect($dup->toArray())->toBe(['outcome' => 'lease_superseded'])
+        ->and($aborted)->toHaveCount(2)
+        ->and(count(array_filter($observer->events, static fn (string $e): bool => str_starts_with($e, 'failed:'))))->toBe(1);
 });

@@ -1,0 +1,352 @@
+{
+  "schema_version": 1,
+  "direction": "rust_to_php",
+  "code_format_regex": "^[a-z0-9_.-]{1,64}$",
+  "http_status_family": {
+    "pattern": "^http_[1-5][0-9]{2}$",
+    "worker_retryable_statuses": [403, 408, 429],
+    "worker_retryable_min_status": 500,
+    "server_permanent_statuses": [404, 410]
+  },
+  "codes": [
+    {
+      "code": "payload_too_large",
+      "sources": ["driver", "upload_failure", "extension"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": "browsehub.payload_too_large",
+      "note": "Permanent on both directions."
+    },
+    {
+      "code": "max_bytes_exceeded",
+      "sources": ["legacy_worker"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": null,
+      "note": "Legacy synonym kept for old workers."
+    },
+    {
+      "code": "redirect_disallowed",
+      "sources": ["extension"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "protect_quarantined",
+      "sources": ["extension"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_404",
+      "sources": ["driver", "extension"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": null,
+      "note": "Upstream source returned HTTP 404 (distinct from API 404 task not found)."
+    },
+    {
+      "code": "http_410",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "lease_superseded",
+      "sources": ["upload_failure"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": "browsehub.lease_superseded",
+      "note": "Reported only on UploadFailure::LeaseRejected (403/404); LeaseLost never calls /fail."
+    },
+    {
+      "code": "multipart_conflict",
+      "sources": ["upload_failure"],
+      "worker_reports": true,
+      "worker_retryable": false,
+      "server_policy": "force_permanent",
+      "overlaps_api_error_code": "browsehub.multipart_conflict"
+    },
+    {
+      "code": "http_403",
+      "sources": ["driver", "extension"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_408",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_429",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_500",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_502",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_503",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "http_504",
+      "sources": ["driver"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "upstream_empty_body",
+      "sources": ["driver", "upload_failure", "extension"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": "browsehub.upstream_empty_body"
+    },
+    {
+      "code": "challenge_blocked",
+      "sources": ["driver", "upload_failure", "extension"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": "browsehub.challenge_blocked"
+    },
+    {
+      "code": "upstream_error_page",
+      "sources": ["driver", "upload_failure", "extension"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": "browsehub.upstream_error_page"
+    },
+    {
+      "code": "challenge_or_html_payload",
+      "sources": ["driver", "upload_failure", "extension"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": "browsehub.challenge_or_html_payload",
+      "note": "Non-retryable on upload response (php_to_rust), bounded retryable task failure on rust_to_php."
+    },
+    {
+      "code": "source_unavailable",
+      "sources": ["driver", "upload_failure", "extension", "daemon"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "browser_timeout",
+      "sources": ["extension"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": null
+    },
+    {
+      "code": "multipart_not_found",
+      "sources": ["upload_failure"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": "browsehub.multipart_not_found"
+    },
+    {
+      "code": "multipart_incomplete",
+      "sources": ["upload_failure"],
+      "worker_reports": true,
+      "worker_retryable": true,
+      "server_policy": "allow_retry_bounded",
+      "overlaps_api_error_code": "browsehub.multipart_incomplete"
+    }
+  ],
+  "not_reported_scenarios": [
+    {
+      "scenario": "UploadFailure::LeaseLost",
+      "sent_to_fail_endpoint": false,
+      "reason": "Lease superseded or unauthorized (401/409 lease_superseded); caller stops without mutating task."
+    },
+    {
+      "scenario": "UploadFailure::UploadInProgress",
+      "sent_to_fail_endpoint": false,
+      "reason": "Another upload holds the task lock (409 upload_in_progress); caller yields."
+    },
+    {
+      "scenario": "UploadFailure::InvalidRequest",
+      "sent_to_fail_endpoint": false,
+      "reason": "Client protocol/header defect; task must not be failed for a local bug."
+    }
+  ],
+  "mixed_version_policy": {
+    "old_worker_new_server": "Permanent codes force status=failed even if worker sends retryable=true; legacy max_bytes_exceeded stays permanent.",
+    "new_worker_old_server": "Unknown valid-format codes obey retryable and max_attempts ceiling, preventing infinite retries and ownership hijacks.",
+    "invalid_format": "Rejected with HTTP 422 before repository mutation; task state and owner remain unchanged."
+  },
+  "vectors": [
+    {
+      "name": "payload_too_large_ignores_retryable_true",
+      "error_code": "payload_too_large",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "http_404_ignores_retryable_true",
+      "error_code": "http_404",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "http_410_ignores_retryable_true",
+      "error_code": "http_410",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "multipart_conflict_ignores_retryable_true",
+      "error_code": "multipart_conflict",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "legacy_max_bytes_exceeded_ignores_retryable_true",
+      "error_code": "max_bytes_exceeded",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "http_429_requeues_with_attempts_remaining",
+      "error_code": "http_429",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 2,
+      "expected_outcome": "requeued",
+      "expected_status": "pending"
+    },
+    {
+      "name": "http_429_fails_on_last_attempt",
+      "error_code": "http_429",
+      "retryable": true,
+      "attempt": 2,
+      "max_attempts": 2,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "http_503_requeues_with_attempts_remaining",
+      "error_code": "http_503",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 2,
+      "expected_outcome": "requeued",
+      "expected_status": "pending"
+    },
+    {
+      "name": "http_503_fails_on_last_attempt",
+      "error_code": "http_503",
+      "retryable": true,
+      "attempt": 2,
+      "max_attempts": 2,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "source_unavailable_requeues_then_fails",
+      "error_code": "source_unavailable",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 2,
+      "expected_outcome": "requeued",
+      "expected_status": "pending"
+    },
+    {
+      "name": "source_unavailable_non_retryable_fails",
+      "error_code": "source_unavailable",
+      "retryable": false,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "unknown_valid_code_requeues_bounded",
+      "error_code": "future_worker_error",
+      "retryable": true,
+      "attempt": 1,
+      "max_attempts": 2,
+      "expected_outcome": "requeued",
+      "expected_status": "pending"
+    },
+    {
+      "name": "unknown_valid_code_fails_on_last_attempt",
+      "error_code": "future_worker_error",
+      "retryable": true,
+      "attempt": 2,
+      "max_attempts": 2,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    },
+    {
+      "name": "unknown_valid_code_non_retryable_fails",
+      "error_code": "future_worker_error",
+      "retryable": false,
+      "attempt": 1,
+      "max_attempts": 3,
+      "expected_outcome": "failed",
+      "expected_status": "failed"
+    }
+  ]
+}

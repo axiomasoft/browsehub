@@ -228,10 +228,21 @@ export function classifyDownloadPrefix(
     return 'ok';
 }
 
+function stripControlChars(value) {
+    let out = '';
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code > 0x1F && code !== 0x7F) {
+            out += value[i];
+        }
+    }
+    return out;
+}
+
 export function parseContentDispositionFilename(header) {
     if (typeof header !== 'string' || !header.trim()) return null;
     const starMatch = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
-    let raw = null;
+    let raw;
     if (starMatch && starMatch[1]) {
         try {
             raw = decodeURIComponent(starMatch[1].trim().replace(/^"|"$/g, ''));
@@ -244,7 +255,7 @@ export function parseContentDispositionFilename(header) {
         raw = quoted?.[1] ?? unquoted?.[1] ?? null;
     }
     if (!raw) return null;
-    const cleaned = raw.replace(/[\x00-\x1F\x7F]/g, '').trim();
+    const cleaned = stripControlChars(raw).trim();
     const base = cleaned.replace(/\\/g, '/').split('/').pop() || '';
     if (!base || base === '.' || base === '..' || base.length > 255) {
         return null;
@@ -285,7 +296,7 @@ export function normalizeProgressControlReply(reply) {
 
 export function sanitizeBasename(raw, jobId = '') {
     if (typeof raw !== 'string') return null;
-    const base = raw.replace(/[\x00-\x1F\x7F]/g, '').trim().replace(/\\/g, '/').split('/').pop()?.trim() || '';
+    const base = stripControlChars(raw).trim().replace(/\\/g, '/').split('/').pop()?.trim() || '';
     if (!base || base === '.' || base === '..') {
         return null;
     }

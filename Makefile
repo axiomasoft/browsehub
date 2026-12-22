@@ -1,4 +1,4 @@
-.PHONY: leak-gate env-grep rust-test rust-clippy rust-fmt rust-deny rust-machete rust-quality ext-test lint lint-check analyse refactor-check gate php-api error-codes config-schema php-test php-test-pg ci-contract ci-lint coverage-floors quality test
+.PHONY: leak-gate env-grep rust-test rust-clippy rust-fmt rust-deny rust-machete rust-quality ext-lint ext-test lint lint-check analyse refactor-check gate php-api error-codes config-schema php-test php-test-pg ci-contract ci-lint coverage-floors quality test
 
 leak-gate:
 	python3 scripts/check-domain-leaks.py
@@ -28,42 +28,52 @@ rust-machete:
 
 rust-quality: rust-fmt rust-clippy rust-deny rust-machete
 
+ext-lint:
+	@set -eu; \
+	for file in $$(find worker/extension worker/tests -type f \( -name '*.js' -o -name '*.mjs' \) | sort); do \
+		node --check "$$file"; \
+	done
+	./node_modules/.bin/eslint worker/extension worker/tests
+
 ext-test:
-	node --test worker/tests/extension-download-utils.test.mjs
+	@set -eu; \
+	files=$$(find worker/tests -type f -name '*.test.mjs' | sort); \
+	test -n "$$files" && node --test $$files
 
 lint:
-	./bin/php84 vendor/bin/pint
+	./bin/php85 vendor/bin/pint
 
 lint-check:
-	./bin/php84 vendor/bin/pint --test
+	./bin/php85 vendor/bin/pint --test
 
 analyse:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/phpstan analyse --memory-limit=1G --no-progress
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/phpstan analyse --memory-limit=1G --no-progress
 
 refactor-check:
-	./bin/php84 vendor/bin/rector process --dry-run
+	./bin/php85 vendor/bin/rector process --dry-run
 
 gate:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman gate
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman gate
 
 php-api:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman php-api --check
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman php-api --check
 
 error-codes:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman error-codes --check
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman error-codes --check
 
 config-schema:
-	./bin/php84 env DB_CONNECTION=pgsql vendor/bin/packman config-schema --check
+	./bin/php85 env DB_CONNECTION=pgsql vendor/bin/packman config-schema --check
 
 php-test:
-	./bin/php84 vendor/bin/pest --exclude-group=pg --exclude-group=docker-rig
+	./bin/php85 vendor/bin/pest --exclude-group=pg --exclude-group=docker-rig
 
 php-test-pg:
-	./bin/php84 vendor/bin/pest --group=pg
+	./bin/php85 vendor/bin/pest --group=pg
 
 # Same contract, workflow lint and security audit as the CI repository gate.
 ci-contract:
 	python3 -B scripts/ci-contract.py
+	python3 -B scripts/check-error-contracts.py
 	python3 -B -m unittest discover -s tests/ci -p 'test_*.py'
 
 ci-lint: ci-contract
@@ -72,7 +82,7 @@ ci-lint: ci-contract
 
 # Full suite with coverage (pcov) against PostgreSQL, then the per-path floors CI enforces.
 coverage-floors:
-	./bin/php84 vendor/bin/pest --coverage-clover build/coverage/clover.xml
+	./bin/php85 vendor/bin/pest --coverage-clover build/coverage/clover.xml
 	python3 -B scripts/coverage-floors.py build/coverage/clover.xml
 
 quality:
@@ -89,6 +99,7 @@ quality:
 	$(MAKE) config-schema
 	$(MAKE) leak-gate
 	$(MAKE) env-grep
+	$(MAKE) ext-lint
 	$(MAKE) ci-contract
 
-test: rust-test rust-quality ext-test php-test leak-gate env-grep
+test: rust-test rust-quality ext-lint ext-test php-test leak-gate env-grep

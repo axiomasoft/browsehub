@@ -121,6 +121,7 @@ jobs:
       - name: CI contract and tool tests
         run: |
           python3 -B scripts/ci-contract.py
+          python3 -B scripts/check-error-contracts.py
           python3 -B -m unittest discover -s tests/ci -p 'test_*.py'
 
       - name: Install actionlint
@@ -147,7 +148,7 @@ jobs:
           annotations: true
 
       - name: shellcheck
-        run: shellcheck --severity=warning bin/php84 worker/packaging/*.sh
+        run: shellcheck --severity=warning bin/php85 worker/packaging/*.sh
 
       - name: Domain leak gate and environment access gate
         run: |
@@ -160,12 +161,11 @@ jobs:
           node-version: 'lts/*'
           package-manager-cache: false
 
-      - name: Extension syntax and tests
+      - name: Extension lint and tests
         run: |
           set -euo pipefail
-          for file in worker/extension/*.js worker/extension/*.mjs worker/tests/*.mjs; do
-            node --check "$file"
-          done
+          npm ci --ignore-scripts --no-audit --no-fund
+          make ext-lint
           make ext-test
 
   quality-php:

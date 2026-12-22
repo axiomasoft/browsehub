@@ -57,12 +57,15 @@ Pest mutation testing over the task, lease and profile-sync code. Start it from 
 with `gh workflow run deep-checks.yml -f check=all -f flaky-runs=5`, or through the
 `deep-checks` input of `ci.yml` for a branch whose copy is not on `main` yet.
 
-Locally, with PHP 8.4 (`bin/php84`), a PostgreSQL test database (`PGSQL_*` variables) and the
+Locally, with PHP 8.5 (`bin/php85`), a PostgreSQL test database (`PGSQL_*` variables) and the
 Rust toolchain from `worker/rust-toolchain.toml`:
 
 ```sh
-make quality          # Composer, Pint, PHPStan, Rector, Packman gates, leak/env gates, CI contract
-make test             # Rust tests and lint, extension tests, PHP unit tests, gates
+npm ci --ignore-scripts # pinned ESLint tooling for the MV3 extension (not packaged in .crx)
+make ext-lint         # recursive node --check and ESLint over worker/extension and worker/tests
+make ext-test         # auto-discovered *.test.mjs suites under worker/tests
+make quality          # Composer, Pint, PHPStan, Rector, Packman gates, leak/env gates, ext-lint, CI contract
+make test             # Rust tests and lint, extension lint and tests, PHP unit tests, gates
 make php-test-pg      # PostgreSQL suites
 make coverage-floors  # full suite with pcov, then the floors in tests/coverage-floors.json
 make ci-lint          # CI contract, actionlint and zizmor (offline)
@@ -70,4 +73,5 @@ make ci-lint          # CI contract, actionlint and zizmor (offline)
 
 Coverage floors only move up: a floor two or more points below its measurement fails the job
 until it is raised. Improvement proposals that are out of scope for routine changes live in
-[QUALITY-PROPOSALS.md](QUALITY-PROPOSALS.md).
+[QUALITY-PROPOSALS.md](QUALITY-PROPOSALS.md). The [implementation backlog](backlog/README.md)
+tracks worker and API tasks with acceptance criteria and verification steps.

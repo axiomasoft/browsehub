@@ -33,11 +33,14 @@ final class Workstation extends Model
 {
     use HasUuids;
 
+    #[Override]
     public $incrementing = false;
 
+    #[Override]
     protected $keyType = 'string';
 
     /** @var list<string> */
+    #[Override]
     protected $fillable = [
         'id',
         'name',
@@ -49,6 +52,7 @@ final class Workstation extends Model
     ];
 
     /** @var list<string> */
+    #[Override]
     protected $hidden = ['token_hash'];
 
     #[Override]

@@ -1,0 +1,14 @@
+{
+  "name": "browsehub-dev-tooling",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "ext:lint": "eslint worker/extension worker/tests",
+    "ext:test": "sh -c 'files=$(find worker/tests -type f -name \"*.test.mjs\" | sort); test -n \"$files\" && node --test $files'"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.1"
+  }
+}

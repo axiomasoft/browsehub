@@ -24,6 +24,7 @@ final class PackageSchema
         'workstations',
         'profile_bindings',
         'tasks',
+        'task_upload_locks',
         'control_outbox',
     ];
 

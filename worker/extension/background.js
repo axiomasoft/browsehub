@@ -26,7 +26,6 @@ const pending = new Map();
 let activeProxy = null;
 let appliedGeneration = null;
 let transientBlocked = false;
-let applyingProxy = false;
 let proxyApplyChain = Promise.resolve();
 let heartbeatInFlight = null;
 let syncTimer = null;
@@ -179,7 +178,6 @@ function applyDesiredProxy(desired) {
             return;
         }
 
-        applyingProxy = true;
         try {
             if (desired.mode === 'blocked') {
                 activeProxy = null;
@@ -283,8 +281,6 @@ function applyDesiredProxy(desired) {
                 status: 'error',
                 error: String(error?.message || error).slice(0, 300),
             }).catch(() => {});
-        } finally {
-            applyingProxy = false;
         }
     };
 
@@ -398,7 +394,7 @@ async function cleanupActiveDownload(deps = {}) {
     await closeOffscreenDocumentIfIdle(deps.offscreen);
 }
 
-async function abortActiveDownload(deps = {}) {
+export async function abortActiveDownload(deps = {}) {
     const current = activeDownloadJob;
     if (!current) {
         stopTier2Heartbeat();
@@ -441,6 +437,8 @@ async function waitForChallengeResolution(job) {
             if (current.status === 'complete' && typeof current.url === 'string' && current.url.startsWith('https://')) {
                 const [snap] = await chrome.scripting.executeScript({
                     target: { tabId },
+                    // Runs in the target tab's DOM context, not the service worker.
+                    // eslint-disable-next-line no-undef
                     func: () => (document.documentElement?.innerHTML || '').slice(0, 8192),
                 }).catch(() => [{ result: '' }]);
                 const html = snap?.result || '';
@@ -693,7 +691,7 @@ export async function handleTier2DownloadChanged(delta, deps = {}) {
     if (delta.state?.current === 'complete') {
         currentJob.tier2Completed = true;
         stopTier2Heartbeat();
-        let items = [];
+        let items;
         try {
             items = await downloadsApi.search({ id: delta.id });
         } catch {

@@ -27,6 +27,94 @@
         {
             "package": "axiomasoft/browsehub-core",
             "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidContentLength",
+            "code": "browsehub.invalid_content_length",
+            "type": "urn:packman:problem:browsehub.invalid_content_length",
+            "status": 422,
+            "title": "Invalid Content-Length header",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidContentType",
+            "code": "browsehub.invalid_content_type",
+            "type": "urn:packman:problem:browsehub.invalid_content_type",
+            "status": 422,
+            "title": "Content-Type must be application/octet-stream",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidFilenameHeader",
+            "code": "browsehub.invalid_filename_header",
+            "type": "urn:packman:problem:browsehub.invalid_filename_header",
+            "status": 422,
+            "title": "Invalid X-Filename-Base64 header",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidLeaseAttempt",
+            "code": "browsehub.invalid_lease_attempt",
+            "type": "urn:packman:problem:browsehub.invalid_lease_attempt",
+            "status": 422,
+            "title": "Valid positive X-BrowseHub-Lease-Attempt header is required",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidPartCount",
+            "code": "browsehub.invalid_part_count",
+            "type": "urn:packman:problem:browsehub.invalid_part_count",
+            "status": 422,
+            "title": "Unexpected multipart part count",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidProfileName",
+            "code": "browsehub.invalid_profile_name",
+            "type": "urn:packman:problem:browsehub.invalid_profile_name",
+            "status": 422,
+            "title": "Valid X-Profile-Name header is required",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidSha256Header",
+            "code": "browsehub.invalid_sha256_header",
+            "type": "urn:packman:problem:browsehub.invalid_sha256_header",
+            "status": 422,
+            "title": "Valid lowercase X-Content-SHA256 header is required",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "InvalidTransferMode",
+            "code": "browsehub.invalid_transfer_mode",
+            "type": "urn:packman:problem:browsehub.invalid_transfer_mode",
+            "status": 422,
+            "title": "Invalid X-Transfer-Mode header",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
             "case": "LeaseSuperseded",
             "code": "browsehub.lease_superseded",
             "type": "urn:packman:problem:browsehub.lease_superseded",
@@ -34,6 +122,61 @@
             "title": "Task lease superseded or inactive",
             "retryable": false,
             "category": "conflict"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "LengthRequired",
+            "code": "browsehub.length_required",
+            "type": "urn:packman:problem:browsehub.length_required",
+            "status": 411,
+            "title": "Content-Length header is required",
+            "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "MultipartConflict",
+            "code": "browsehub.multipart_conflict",
+            "type": "urn:packman:problem:browsehub.multipart_conflict",
+            "status": 409,
+            "title": "Multipart session parameters changed",
+            "retryable": false,
+            "category": "conflict"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "MultipartDisabled",
+            "code": "browsehub.multipart_disabled",
+            "type": "urn:packman:problem:browsehub.multipart_disabled",
+            "status": 404,
+            "title": "Direct multipart uploads are disabled",
+            "retryable": false,
+            "category": "not_found"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "MultipartIncomplete",
+            "code": "browsehub.multipart_incomplete",
+            "type": "urn:packman:problem:browsehub.multipart_incomplete",
+            "status": 422,
+            "title": "Multipart upload is incomplete",
+            "retryable": true,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "MultipartNotFound",
+            "code": "browsehub.multipart_not_found",
+            "type": "urn:packman:problem:browsehub.multipart_not_found",
+            "status": 404,
+            "title": "Multipart session not found",
+            "retryable": true,
+            "category": "not_found"
         },
         {
             "package": "axiomasoft/browsehub-core",
@@ -88,6 +231,17 @@
             "status": 422,
             "title": "Uploaded payload SHA-256 mismatch",
             "retryable": false,
+            "category": "validation"
+        },
+        {
+            "package": "axiomasoft/browsehub-core",
+            "enum": "BrowseHub\\Errors\\BrowseHubErrorCode",
+            "case": "StreamUnavailable",
+            "code": "browsehub.stream_unavailable",
+            "type": "urn:packman:problem:browsehub.stream_unavailable",
+            "status": 422,
+            "title": "Request input stream unavailable",
+            "retryable": true,
             "category": "validation"
         },
         {

@@ -14,6 +14,7 @@ use BrowseHub\Contracts\Tasks\TaskLifecycleObserver;
 use BrowseHub\Database\SchemaTables;
 use BrowseHub\Domain\Dto\StagedArtifact;
 use BrowseHub\Domain\Dto\StoredArtifact;
+use BrowseHub\Domain\Dto\TaskFailureResult;
 use BrowseHub\Domain\Enums\TaskStatus;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use Closure;
@@ -46,6 +47,7 @@ final readonly class TaskRepository
         'http_404',
         'http_410',
         'lease_superseded',
+        'multipart_conflict',
     ];
 
     public function __construct(
@@ -289,9 +291,9 @@ final readonly class TaskRepository
     }
 
     /**
-     * Commit a staged artifact atomically under pre-lock I1, I2 fencing, and I3 timeouts.
+     * Commit a staged artifact atomically under pre-lock I1, I2 fencing, upload ownership verification, and I3 timeouts.
      *
-     * @return array{outcome: 'uploaded'|'not_found'|'forbidden'|'lease_superseded', artifact?: StoredArtifact, task?: Task}
+     * @return array{outcome: 'uploaded'|'not_found'|'forbidden'|'lease_superseded'|'upload_in_progress', artifact?: StoredArtifact, task?: Task}
      */
     public function markUploaded(
         string $taskId,
@@ -301,6 +303,7 @@ final readonly class TaskRepository
         StagedArtifact $staged,
         string $transportTier,
         bool $multipart = false,
+        ?string $uploadOperationId = null,
     ): array {
         $snapshot = $this->findById($taskId);
         if (! $snapshot instanceof Task) {
@@ -316,6 +319,7 @@ final readonly class TaskRepository
             $staged,
             $transportTier,
             $multipart,
+            $uploadOperationId,
         ): array {
             // Invariant I1: acquire host-domain locks BEFORE locking bh_tasks.
             $this->observer?->lockBeforeTask($snapshot, $staged);
@@ -332,6 +336,25 @@ final readonly class TaskRepository
             // Staging is outside the transaction. Recheck after the host and task locks.
             if ($this->leaseGate !== null && ! $this->leaseGate->isClaimableLocked($lockedTask)) {
                 return ['outcome' => 'lease_superseded'];
+            }
+
+            // Lock order: host_owner < bh_tasks < bh_task_upload_locks (no FK on bh_task_upload_locks).
+            if ($uploadOperationId !== null && $this->isPgsql()) {
+                $locksTable = $this->table('task_upload_locks');
+                $lockRow = $this->db->selectOne(
+                    "SELECT operation_id, (expires_at > clock_timestamp()) AS live
+                     FROM {$locksTable}
+                     WHERE task_id = ?
+                     FOR UPDATE",
+                    [$taskId],
+                    false,
+                );
+                if (! is_object($lockRow) || ! ((bool) ($lockRow->live ?? false))) {
+                    return ['outcome' => 'lease_superseded'];
+                }
+                if (($lockRow->operation_id ?? null) !== $uploadOperationId) {
+                    return ['outcome' => 'upload_in_progress'];
+                }
             }
 
             $stored = $this->storage?->commitLocked($lockedTask, $staged) ?? new StoredArtifact(
@@ -413,11 +436,10 @@ final readonly class TaskRepository
     }
 
     /**
-     * Record a worker failure: requeue to `pending` when retryable and attempts remain, or fail terminally.
-     *
-     * @return array{outcome: 'requeued'|'failed'|'not_found'|'forbidden'|'lease_superseded', status?: string, attempts?: int}
+     * Record a worker failure with a strongly typed {@see TaskFailureResult}.
+     * Requeues to `pending` when retryable and attempts remain, or fails terminally.
      */
-    public function markFailed(
+    public function recordFailure(
         string $taskId,
         string $workstationId,
         string $profileName,
@@ -425,10 +447,10 @@ final readonly class TaskRepository
         string $errorCode,
         ?string $detail,
         bool $retryable,
-    ): array {
+    ): TaskFailureResult {
         $snapshot = $this->findById($taskId);
         if (! $snapshot instanceof Task) {
-            return ['outcome' => 'not_found'];
+            return TaskFailureResult::notFound();
         }
 
         /** @var array{key: string, upload_id: string}|null $abortTarget */
@@ -444,7 +466,7 @@ final readonly class TaskRepository
             $detail,
             $retryable,
             &$abortTarget,
-        ): array {
+        ): TaskFailureResult {
             // Invariant I1: pre-lock before locking bh_tasks.
             $this->observer?->lockBeforeTask($snapshot, null);
 
@@ -454,7 +476,11 @@ final readonly class TaskRepository
 
             $guard = $this->checkLeaseAccess($lockedTask, $workstationId, $profileName, $leaseAttempt);
             if ($guard !== null || ! $lockedTask instanceof Task) {
-                return ['outcome' => $guard ?? 'not_found'];
+                return match ($guard) {
+                    'forbidden' => TaskFailureResult::forbidden(),
+                    'lease_superseded' => TaskFailureResult::leaseSuperseded(),
+                    default => TaskFailureResult::notFound(),
+                };
             }
 
             $attempts = $lockedTask->attempts;
@@ -462,8 +488,8 @@ final readonly class TaskRepository
 
             $canRetry = $retryable && ! in_array($errorCode, self::PERMANENT_ERROR_CODES, true);
             $nextStatus = ($canRetry && $attempts < $maxAttempts)
-                ? TaskStatus::Pending->value
-                : TaskStatus::Failed->value;
+                ? TaskStatus::Pending
+                : TaskStatus::Failed;
 
             $updated = $this->db->update(
                 "UPDATE {$tasksTable}
@@ -480,35 +506,59 @@ final readonly class TaskRepository
                    AND assigned_workstation_id = ?
                    AND assigned_profile_name = ?
                    AND attempts = ?",
-                [$nextStatus, $errorCode, $detail, $taskId, $workstationId, $profileName, $leaseAttempt],
+                [$nextStatus->value, $errorCode, $detail, $taskId, $workstationId, $profileName, $leaseAttempt],
             );
 
             if ($updated !== 1) {
-                return ['outcome' => 'lease_superseded'];
+                return TaskFailureResult::leaseSuperseded();
             }
 
             $abortTarget = $this->extractMultipartAbortTarget($lockedTask->multipart_upload);
             $fresh = $this->findById($taskId) ?? $lockedTask;
 
-            if ($nextStatus === TaskStatus::Failed->value) {
+            if ($nextStatus === TaskStatus::Failed) {
                 $this->observer?->onFailed($this->observerSnapshot($fresh, $lockedTask), $errorCode, $detail);
-            } else {
-                $this->outbox->workAvailable($fresh->route_pool_key);
+
+                return TaskFailureResult::failed($attempts);
             }
 
-            return [
-                'outcome' => $nextStatus === TaskStatus::Pending->value ? 'requeued' : 'failed',
-                'status' => $nextStatus,
-                'attempts' => $attempts,
-            ];
+            $this->outbox->workAvailable($fresh->route_pool_key);
+
+            return TaskFailureResult::requeued($attempts);
         });
 
         // Best-effort S3 multipart abort strictly outside the DB transaction (I3).
-        if ($abortTarget !== null && in_array($result['outcome'], ['requeued', 'failed'], true)) {
+        if ($abortTarget !== null && $result->outcome->isTransitioned()) {
             $this->bestEffortAbortMultipart($abortTarget['key'], $abortTarget['upload_id']);
         }
 
         return $result;
+    }
+
+    /**
+     * Record a worker failure: requeue to `pending` when retryable and attempts remain, or fail terminally.
+     * Kept for v1.x public API compatibility; prefer {@see self::recordFailure()} for typed outcomes.
+     *
+     * @return array{outcome: 'requeued'|'failed'|'not_found'|'forbidden'|'lease_superseded', status?: string, attempts?: int}
+     */
+    public function markFailed(
+        string $taskId,
+        string $workstationId,
+        string $profileName,
+        int $leaseAttempt,
+        string $errorCode,
+        ?string $detail,
+        bool $retryable,
+    ): array {
+        return $this->recordFailure(
+            taskId: $taskId,
+            workstationId: $workstationId,
+            profileName: $profileName,
+            leaseAttempt: $leaseAttempt,
+            errorCode: $errorCode,
+            detail: $detail,
+            retryable: $retryable,
+        )->toArray();
     }
 
     /**
@@ -824,7 +874,8 @@ final readonly class TaskRepository
     }
 
     /**
-     * Update `multipart_upload` session JSON strictly when leased to the active attempt (fencing I2).
+     * Update `multipart_upload` session JSON strictly when leased to the active attempt (fencing I2)
+     * and, when `$uploadOperationId` is provided on PostgreSQL, still owned by that live upload lock.
      *
      * @param  array<string, mixed>  $session
      */
@@ -834,12 +885,21 @@ final readonly class TaskRepository
         string $profileName,
         int $leaseAttempt,
         array $session,
+        ?string $uploadOperationId = null,
     ): bool {
         $tasksTable = $this->table('tasks');
         $encoded = json_encode($session, JSON_THROW_ON_ERROR);
         $liveLease = self::LIVE_LEASE_SQL;
+        $bindings = [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName, $this->tasksOptions->leaseGraceSeconds];
+        $lockClause = '';
 
-        return $this->db->update(
+        if ($uploadOperationId !== null && $this->isPgsql()) {
+            $locksTable = $this->table('task_upload_locks');
+            $lockClause = " AND EXISTS (SELECT 1 FROM {$locksTable} l WHERE l.task_id = {$tasksTable}.id AND l.operation_id = ? AND l.expires_at > clock_timestamp() FOR UPDATE)";
+            $bindings[] = $uploadOperationId;
+        }
+
+        $save = fn (): bool => $this->db->update(
             "UPDATE {$tasksTable}
              SET multipart_upload = ?::jsonb,
                  updated_at = clock_timestamp()
@@ -848,9 +908,49 @@ final readonly class TaskRepository
                AND attempts = ?
                AND assigned_workstation_id = ?
                AND assigned_profile_name = ?
-               AND {$liveLease}",
-            [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName, $this->tasksOptions->leaseGraceSeconds],
+               AND {$liveLease}{$lockClause}",
+            $bindings,
         ) === 1;
+
+        if ($lockClause === '') {
+            return $save();
+        }
+
+        // Lock the task first, then pin the upload owner until the session update commits.
+        // A plain EXISTS can see the previous owner while UPDATE waits on the task row.
+        return $this->runLockedTransaction(function () use ($tasksTable, $taskId, $save): bool {
+            $this->db->selectOne("SELECT id FROM {$tasksTable} WHERE id = ? FOR UPDATE", [$taskId], false);
+
+            return $save();
+        });
+    }
+
+    /**
+     * Check whether a different live upload operation currently owns `$taskId` on PostgreSQL.
+     */
+    public function isUploadLockHeldByOther(string $taskId, string $uploadOperationId): bool
+    {
+        if (! $this->isPgsql()) {
+            return false;
+        }
+
+        $locksTable = $this->table('task_upload_locks');
+        $row = $this->db->selectOne(
+            "SELECT operation_id
+             FROM {$locksTable}
+             WHERE task_id = ?
+               AND operation_id <> ?
+               AND expires_at > clock_timestamp()",
+            [$taskId, $uploadOperationId],
+            false,
+        );
+
+        return is_object($row);
+    }
+
+    private function isPgsql(): bool
+    {
+        return $this->db instanceof Connection && $this->db->getDriverName() === 'pgsql';
     }
 
     /** @return 'not_found'|'forbidden'|'lease_superseded'|null */

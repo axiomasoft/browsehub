@@ -50,7 +50,7 @@ final readonly class MultipartUploadService
 
     /**
      * @param  list<string>  $checksums
-     * @return array{outcome: 'ok'|'not_found'|'forbidden'|'lease_superseded'|'conflict'|'payload_too_large', session_id?: string, parts?: list<array{number: int, bytes: int, url: string, headers: array<string, string>}>}
+     * @return array{outcome: 'ok'|'not_found'|'forbidden'|'lease_superseded'|'upload_in_progress'|'conflict'|'payload_too_large', session_id?: string, parts?: list<array{number: int, bytes: int, url: string, headers: array<string, string>}>}
      */
     public function start(
         string $taskId,
@@ -64,6 +64,7 @@ final readonly class MultipartUploadService
         ?string $filename,
         string $contentType,
         int $globalMaxBytes,
+        ?string $uploadOperationId = null,
     ): array {
         $ownership = $this->tasks->checkUploadOwnership($taskId, $workstationId, $profileName, $leaseAttempt);
         if ($ownership['outcome'] !== 'ok' || ! isset($ownership['task'])) {
@@ -136,11 +137,15 @@ final readonly class MultipartUploadService
             'expires_at' => $expiresAt,
         ];
 
-        if (! $this->tasks->saveMultipartSession($taskId, $workstationId, $profileName, $leaseAttempt, $session)) {
+        if (! $this->tasks->saveMultipartSession($taskId, $workstationId, $profileName, $leaseAttempt, $session, $uploadOperationId)) {
             try {
                 $this->storage->abort($stagingKey, $uploadId);
             } catch (Throwable) {
                 // Best effort abort on lease race.
+            }
+
+            if ($uploadOperationId !== null && $this->tasks->isUploadLockHeldByOther($taskId, $uploadOperationId)) {
+                return ['outcome' => 'upload_in_progress'];
             }
 
             return ['outcome' => 'lease_superseded'];
@@ -155,7 +160,7 @@ final readonly class MultipartUploadService
 
     /**
      * @return array{
-     *     outcome: 'uploaded'|'cached'|'not_found'|'forbidden'|'lease_superseded'|'multipart_not_found'|'multipart_incomplete'|'validation_failed'|'payload_too_large',
+     *     outcome: 'uploaded'|'cached'|'not_found'|'forbidden'|'lease_superseded'|'upload_in_progress'|'multipart_not_found'|'multipart_incomplete'|'validation_failed'|'payload_too_large',
      *     receipt?: array<string, mixed>,
      *     validation?: PayloadValidationResult,
      *     error?: string,
@@ -168,6 +173,7 @@ final readonly class MultipartUploadService
         string $profileName,
         int $leaseAttempt,
         int $globalMaxBytes,
+        ?string $uploadOperationId = null,
     ): array {
         $task = $this->tasks->findById($taskId);
         if (! $task instanceof Task) {
@@ -280,7 +286,9 @@ final readonly class MultipartUploadService
                 throw $error;
             }
 
-            $deleteStaging = true;
+            // A replacement owner can still need the same multipart source. On a
+            // failed guarded commit, clean up only this operation's promoted copy.
+            $deleteStaging = $uploadOperationId === null;
 
             $persisted = $this->tasks->markUploaded(
                 taskId: $taskId,
@@ -290,6 +298,7 @@ final readonly class MultipartUploadService
                 staged: $staged,
                 transportTier: $transferMode,
                 multipart: true,
+                uploadOperationId: $uploadOperationId,
             );
 
             if ($persisted['outcome'] !== 'uploaded' || ! isset($persisted['artifact'])) {
@@ -297,6 +306,7 @@ final readonly class MultipartUploadService
             }
 
             $committed = true;
+            $deleteStaging = true;
             $artifact = $persisted['artifact'];
 
             return [

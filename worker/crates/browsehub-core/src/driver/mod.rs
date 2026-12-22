@@ -361,4 +361,86 @@ mod tests {
             ("source_unavailable".to_string(), true)
         );
     }
+
+    #[test]
+    fn worker_failure_contract_matches_driver_and_upload_failure_rules() {
+        use crate::upload_failure::UploadFailure;
+        use std::path::Path;
+
+        #[derive(Deserialize)]
+        struct Fixture {
+            direction: String,
+            http_status_family: HttpFamily,
+            codes: Vec<CodeEntry>,
+            not_reported_scenarios: Vec<NotReported>,
+        }
+
+        #[derive(Deserialize)]
+        struct HttpFamily {
+            worker_retryable_statuses: Vec<u16>,
+            worker_retryable_min_status: u16,
+            server_permanent_statuses: Vec<u16>,
+        }
+
+        #[derive(Deserialize)]
+        struct CodeEntry {
+            code: String,
+            worker_retryable: bool,
+            server_policy: String,
+        }
+
+        #[derive(Deserialize)]
+        struct NotReported {
+            scenario: String,
+            sent_to_fail_endpoint: bool,
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/worker-failure-codes.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let fixture: Fixture = serde_json::from_str(&raw).unwrap();
+        assert_eq!(fixture.direction, "rust_to_php");
+
+        for status in &fixture.http_status_family.worker_retryable_statuses {
+            assert!(
+                DriverDownloadError::HttpStatus(*status).retryable(),
+                "http_{status} must be retryable"
+            );
+        }
+        assert!(
+            DriverDownloadError::HttpStatus(fixture.http_status_family.worker_retryable_min_status)
+                .retryable()
+        );
+        for status in &fixture.http_status_family.server_permanent_statuses {
+            assert!(
+                !DriverDownloadError::HttpStatus(*status).retryable(),
+                "http_{status} must be permanent"
+            );
+        }
+
+        for entry in fixture.codes {
+            if let Some(status_str) = entry.code.strip_prefix("http_")
+                && let Ok(status) = status_str.parse::<u16>()
+            {
+                let err = DriverDownloadError::HttpStatus(status);
+                assert_eq!(err.error_code(), entry.code);
+                assert_eq!(err.retryable(), entry.worker_retryable, "{}", entry.code);
+                if entry.server_policy == "force_permanent" {
+                    assert!(!err.retryable(), "{} should not be retryable", entry.code);
+                }
+            }
+        }
+
+        for scenario in fixture.not_reported_scenarios {
+            assert!(!scenario.sent_to_fail_endpoint);
+            let failure = match scenario.scenario.as_str() {
+                "UploadFailure::LeaseLost" => UploadFailure::LeaseLost,
+                "UploadFailure::UploadInProgress" => UploadFailure::UploadInProgress,
+                "UploadFailure::InvalidRequest" => UploadFailure::InvalidRequest,
+                other => panic!("unexpected not_reported scenario '{other}'"),
+            };
+            assert_eq!(failure.error_code(), None, "{}", scenario.scenario);
+        }
+    }
 }

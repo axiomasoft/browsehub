@@ -13,6 +13,7 @@ use Illuminate\Console\Command;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use JsonException;
+use Override;
 use Packman\Attributes\Api;
 use Symfony\Component\Console\Attribute\AsCommand;
 
@@ -23,6 +24,7 @@ use Symfony\Component\Console\Attribute\AsCommand;
 #[AsCommand(name: 'browsehub:workstation')]
 final class BrowseHubWorkstationCommand extends Command
 {
+    #[Override]
     protected $signature = 'browsehub:workstation
         {action : register|bind|unbind|status|disable|enable|rotate-token|start-profiles|stop-profiles|release-profiles|set-driver|reconcile}
         {--name= : Workstation name (for register)}
@@ -34,6 +36,7 @@ final class BrowseHubWorkstationCommand extends Command
         {--driver= : Browser driver kind: yandex_mv3|chromium_cdp (for bind/set-driver)}
         {--route= : Route reference (for bind)}';
 
+    #[Override]
     protected $description = 'Manage BrowseHub workstation registrations, profile bindings, and sync status.';
 
     public function handle(WorkstationSyncService $sync, RouteCatalogUiProvider $catalog): int

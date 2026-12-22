@@ -63,6 +63,46 @@ pub(super) fn create_pipe() -> Result<(OwnedHandle, OwnedHandle)> {
 }
 
 #[cfg(test)]
+pub(super) fn spawn_pipe_fixture(mode: &str) -> Result<(File, File, Process, File)> {
+    let (child_read, writer) = create_pipe()?;
+    let (reader, child_write) = create_pipe()?;
+    let child_write_file = File::from(child_write);
+    let held_write = child_write_file.try_clone().context("clone child_write")?;
+    let exe = crate::env::current_exe().context("resolve current_exe")?;
+    let (id, job) = launch_with_cdp_pipes(
+        &exe,
+        vec![
+            "--ignored".into(),
+            "--exact".into(),
+            "driver::cdp_pipe::tests::cdp_pipe_exit_fixture".into(),
+            "--".into(),
+            format!("--fixture-mode={mode}"),
+        ],
+        &File::from(child_read),
+        &child_write_file,
+    )?;
+    Ok((
+        File::from(writer),
+        File::from(reader),
+        Process { id, job },
+        held_write,
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn open_fixture_pipes() -> Option<(File, File)> {
+    let handles = crate::env::args().find_map(|arg| {
+        arg.strip_prefix("--remote-debugging-io-pipes=")
+            .map(str::to_owned)
+    })?;
+    let (input, output) = handles.split_once(',')?;
+    let raw_handle = |value: &str| value.parse::<u32>().ok().map(|v| v as usize as _);
+    let input = unsafe { File::from_raw_handle(raw_handle(input)?) };
+    let output = unsafe { File::from_raw_handle(raw_handle(output)?) };
+    Some((input, output))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::driver::cdp_pipe::CdpPipeClient;

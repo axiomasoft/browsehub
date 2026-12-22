@@ -17,7 +17,7 @@ it('preserves the empty-body retry budget on the worker wire including zero', fu
     }
 
     foreach ([-1, 11] as $invalid) {
-        expect(fn () => $validator->validate(new ChallengeProfile(maxEmptyBodyRetries: $invalid)))
+        expect(fn (): ChallengeProfile => $validator->validate(new ChallengeProfile(maxEmptyBodyRetries: $invalid)))
             ->toThrow(InvalidArgumentException::class, 'max_empty_body_retries');
     }
 });

@@ -231,9 +231,10 @@ try {
     if ($mode === 'hold_upload_lock') {
         $guard = new UploadLockGuard($connection, $locksOptions);
         $taskId = (string) $payload['task_id'];
-        $acquired = $guard->tryAcquire($taskId);
-        if (! $acquired) {
-            echo json_encode(['status' => 'ok', 'acquired' => false], JSON_THROW_ON_ERROR);
+        $pid = (int) $pdo->query('SELECT pg_backend_pid()')->fetchColumn();
+        $claim = $guard->acquire($taskId);
+        if ($claim === null) {
+            echo json_encode(['status' => 'ok', 'acquired' => false, 'backend_pid' => $pid], JSON_THROW_ON_ERROR);
             exit(0);
         }
 
@@ -241,19 +242,20 @@ try {
             // Signal readiness and block on barrier until parent finishes testing 409 upload_in_progress.
             $waitBarrier($pdo, is_string($payload['barrier_key'] ?? null) ? $payload['barrier_key'] : null);
         } finally {
-            $guard->release($taskId);
+            $guard->releaseClaim($claim);
         }
-        echo json_encode(['status' => 'ok', 'acquired' => true], JSON_THROW_ON_ERROR);
+        echo json_encode(['status' => 'ok', 'acquired' => true, 'backend_pid' => $pid, 'operation_id' => $claim->operationId], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
     if ($mode === 'upload_advisory') {
         $guard = new UploadLockGuard($connection, $locksOptions);
-        $acquired = $guard->tryAcquire((string) $payload['task_id']);
-        if ($acquired) {
-            $guard->release((string) $payload['task_id']);
+        $pid = (int) $pdo->query('SELECT pg_backend_pid()')->fetchColumn();
+        $claim = $guard->acquire((string) $payload['task_id']);
+        if ($claim !== null) {
+            $guard->releaseClaim($claim);
         }
-        echo json_encode(['status' => 'ok', 'acquired' => $acquired], JSON_THROW_ON_ERROR);
+        echo json_encode(['status' => 'ok', 'acquired' => $claim !== null, 'backend_pid' => $pid], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
