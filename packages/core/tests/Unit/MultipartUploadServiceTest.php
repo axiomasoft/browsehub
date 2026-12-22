@@ -14,6 +14,7 @@ use BrowseHub\Configuration\CentrifugoOptions;
 use BrowseHub\Configuration\ChallengeProfilesOptions;
 use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Configuration\MultipartOptions;
+use BrowseHub\Configuration\StorageOptions;
 use BrowseHub\Configuration\TasksOptions;
 use BrowseHub\Contracts\Challenges\PayloadValidator;
 use BrowseHub\Contracts\Proxy\ProxyProvider;
@@ -30,6 +31,7 @@ use BrowseHub\Infrastructure\Challenges\ConfigChallengeProfileProvider;
 use BrowseHub\Infrastructure\Challenges\DefaultHtmlGuardValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
+use BrowseHub\Infrastructure\Storage\FlysystemArtifactStorage;
 use BrowseHub\Infrastructure\Storage\S3MultipartArtifactStorage;
 use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
@@ -40,6 +42,7 @@ use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use League\Flysystem\AwsS3V3\AwsS3V3Adapter as FlysystemS3Adapter;
 use League\Flysystem\Filesystem;
+use Pdo\Sqlite;
 
 uses(CoreTestCase::class);
 
@@ -60,8 +63,17 @@ function makeTaskRepoForMultipart(ConnectionInterface $db, ?ArtifactStorage $sto
 
 function makeSqliteTaskDb(): SQLiteConnection
 {
-    $pdo = new PDO('sqlite::memory:');
+    $pdo = new Sqlite('sqlite::memory:');
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->createFunction('clock_timestamp', static fn (): string => now()->toIso8601String(), 0);
+    $pdo->createFunction('decode', static fn (string $hex, string $_fmt): string => (string) hex2bin($hex), 2);
+    $pdo->createFunction('jsonb_set', static function (string $doc, string $path, string $val): string {
+        $data = json_decode($doc, true, flags: JSON_THROW_ON_ERROR);
+        $key = trim($path, '{}');
+        $data[$key] = json_decode($val, true, flags: JSON_THROW_ON_ERROR);
+
+        return json_encode($data, JSON_THROW_ON_ERROR);
+    }, 3);
 
     $connection = new class($pdo, ':memory:', '', ['name' => 'sqlite_mp']) extends SQLiteConnection
     {
@@ -74,6 +86,17 @@ function makeSqliteTaskDb(): SQLiteConnection
             );
 
             return parent::select($sql, $bindings, $useReadPdo, $fetchUsing);
+        }
+
+        public function affectingStatement($query, $bindings = [])
+        {
+            $sql = str_replace(
+                ["COALESCE(multipart_upload, '{}'::jsonb)", '?::jsonb'],
+                ["COALESCE(multipart_upload, '{}')", '?'],
+                (string) $query,
+            );
+
+            return parent::affectingStatement($sql, $bindings);
         }
     };
 
@@ -499,3 +522,77 @@ it('rejects a multipart completion when the lease expires or the owner cancels d
         ->and($task?->artifact_ref)->toBeNull()
         ->and($task?->multipart_upload)->not->toHaveKey('receipt');
 })->with(['expired' => false, 'cancelled' => true]);
+
+it('returns the stored receipt idempotently on retry and cleans only losing staging keys on storage error', function (): void {
+    Storage::fake('local');
+    $db = makeSqliteTaskDb();
+    $ids = seedSqliteMultipartTask($db);
+    $repo = makeTaskRepoForMultipart($db);
+    $validator = Mockery::mock(PayloadValidator::class);
+    $validator->shouldReceive('validate')->andReturn(PayloadValidationResult::ok());
+
+    // Case 1: completeStaging throws transient storage error -> no commit, no receipt, retry still works.
+    $mpErr = Mockery::mock(MultipartArtifactStorage::class);
+    $mpErr->shouldReceive('maxBytes')->andReturn(1024 * 1024);
+    $mpErr->shouldReceive('completeStaging')->once()->andThrow(new RuntimeException('S3 temporarily unavailable'));
+    $mpErr->shouldNotReceive('promoteStaged');
+    $mpErr->shouldNotReceive('deleteStaging');
+
+    $serviceErr = new MultipartUploadService($repo, $mpErr, $validator);
+    expect(fn (): array => $serviceErr->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024))
+        ->toThrow(RuntimeException::class, 'S3 temporarily unavailable');
+
+    // Case 2: complete succeeds and stores receipt; retry after lost response returns cached receipt without touching S3.
+    $completed = new CompletedMultipart('s3', 'staging/key-1', 'up-1', '"etag"', 128, '', [base64_encode(hash('sha256', 'x', binary: true))]);
+    $staged = new StagedArtifact('committed/'.$ids['task_id'].'/op-1/'.str_repeat('a', 64), str_repeat('a', 64), 128, 'doc.pdf', 'application/pdf');
+    $mpOk = Mockery::mock(MultipartArtifactStorage::class);
+    $mpOk->shouldReceive('maxBytes')->andReturn(1024 * 1024);
+    $mpOk->shouldReceive('completeStaging')->once()->andReturn($completed);
+    $mpOk->shouldReceive('readPrefix')->once()->andReturn('%PDF-1.7 body');
+    $mpOk->shouldReceive('promoteStaged')->once()->andReturn($staged);
+    $mpOk->shouldReceive('deleteStaging')->once()->with('staging/key-1');
+
+    $serviceOk = new MultipartUploadService($repo, $mpOk, $validator);
+    $first = $serviceOk->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
+    expect($first['outcome'])->toBe('uploaded')
+        ->and($first['receipt']['task_id'])->toBe($ids['task_id']);
+
+    $retry = $serviceOk->complete($ids['task_id'], $ids['session_id'], $ids['workstation_id'], 'p01', 1, 1024 * 1024);
+    expect($retry['outcome'])->toBe('cached')
+        ->and($retry['receipt'])->toBe($first['receipt']);
+});
+
+it('uses unique per-operation staging keys in FlysystemArtifactStorage so losing uploads never collide', function (): void {
+    Storage::fake('local');
+    $db = makeSqliteTaskDb();
+    $ids = seedSqliteMultipartTask($db);
+    $task = makeTaskRepoForMultipart($db)->findById($ids['task_id']);
+    expect($task)->toBeInstanceOf(Task::class);
+
+    $storage = new FlysystemArtifactStorage(
+        app(FilesystemFactory::class),
+        new StorageOptions(disk: 'local', prefix: 'bh-unique'),
+        new DefaultHtmlGuardValidator(new ConfigChallengeProfileProvider(new ChallengeProfilesOptions)),
+    );
+
+    $body = '%PDF-1.4 unique-op';
+    $sha = hash('sha256', $body);
+    $s1 = fopen('php://temp', 'r+');
+    $s2 = fopen('php://temp', 'r+');
+    assert(is_resource($s1) && is_resource($s2));
+    fwrite($s1, $body);
+    rewind($s1);
+    fwrite($s2, $body);
+    rewind($s2);
+
+    $staged1 = $storage->stageStream($task, $s1, strlen($body), $sha, 'doc.pdf', 'application/pdf');
+    $staged2 = $storage->stageStream($task, $s2, strlen($body), $sha, 'doc.pdf', 'application/pdf');
+    fclose($s1);
+    fclose($s2);
+
+    expect($staged1->stagingKey)->not->toBe($staged2->stagingKey);
+
+    $storage->cleanupStaged($staged2);
+    expect(Storage::disk('local')->exists($staged1->stagingKey))->toBeTrue()
+        ->and(Storage::disk('local')->exists($staged2->stagingKey))->toBeFalse();
+});

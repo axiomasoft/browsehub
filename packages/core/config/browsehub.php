@@ -66,5 +66,6 @@ return [
         'lock_timeout' => '2s',
         'statement_timeout' => '10s',
         'upload_prefix' => 'browsehub.task_upload:',
+        'upload_lock_ttl_seconds' => 120,
     ],
 ];

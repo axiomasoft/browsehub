@@ -186,27 +186,40 @@ it('takes the upload lock on the write connection of a read/write split', functi
     ]);
     $split = $this->app['db']->connection('pgsql_split');
     expect($split)->toBeInstanceOf(Connection::class);
+    $split->statement('SET search_path TO '.$this->fixtureSchema);
 
-    $guard = new UploadLockGuard($split, new LocksOptions);
+    $guard = new UploadLockGuard($split, new LocksOptions(uploadLockTtlSeconds: 60));
     $taskId = (string) Str::uuid();
     $other = $this->connectionPdo('browsehub-upload-lock-peer');
-    $key = (new LocksOptions)->uploadPrefix.$taskId;
-    $peerTry = static function () use ($other, $key): bool {
-        $stmt = $other->prepare('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired');
-        $stmt->execute([$key]);
-        $acquired = (bool) $stmt->fetchColumn();
+    $peerAcquire = static function () use ($other, $taskId): bool {
+        $opId = (string) Str::uuid();
+        $stmt = $other->prepare(<<<'SQL'
+            INSERT INTO bh_task_upload_locks (task_id, operation_id, acquired_at, expires_at, updated_at)
+            VALUES (?, ?, clock_timestamp(), clock_timestamp() + interval '60 seconds', clock_timestamp())
+            ON CONFLICT (task_id) DO UPDATE SET
+                operation_id = EXCLUDED.operation_id,
+                acquired_at = clock_timestamp(),
+                expires_at = EXCLUDED.expires_at,
+                updated_at = clock_timestamp()
+            WHERE bh_task_upload_locks.expires_at <= clock_timestamp()
+            RETURNING operation_id
+        SQL);
+        $stmt->execute([$taskId, $opId]);
+        $acquired = $stmt->fetchColumn() === $opId;
         if ($acquired) {
-            $other->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([$key]);
+            $other->prepare('DELETE FROM bh_task_upload_locks WHERE task_id = ? AND operation_id = ?')->execute([$taskId, $opId]);
         }
 
         return $acquired;
     };
 
     try {
-        expect($guard->tryAcquire($taskId))->toBeTrue()
-            ->and($peerTry())->toBeFalse();
-        $guard->release($taskId);
-        expect($peerTry())->toBeTrue();
+        $claim = $guard->acquire($taskId);
+        expect($claim)->not->toBeNull()
+            ->and($guard->isOwnedBy($claim))->toBeTrue()
+            ->and($peerAcquire())->toBeFalse()
+            ->and($guard->releaseClaim($claim))->toBeTrue()
+            ->and($peerAcquire())->toBeTrue();
     } finally {
         $split->disconnect();
     }

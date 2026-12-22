@@ -5,6 +5,8 @@ declare(strict_types=1);
 use BrowseHub\Application\Control\ControlOutbox;
 use BrowseHub\Application\Sync\WorkstationSyncService;
 use BrowseHub\Application\Tasks\TaskQueueService;
+use BrowseHub\Application\Tasks\UploadLockGuard;
+use BrowseHub\Configuration\LocksOptions;
 use BrowseHub\Contracts\Storage\ArtifactStorage;
 use BrowseHub\Contracts\Storage\MultipartArtifactStorage;
 use BrowseHub\Contracts\Tasks\TaskLeaseGate;
@@ -20,7 +22,9 @@ use BrowseHub\Errors\BrowseHubErrorCode;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use BrowseHub\Infrastructure\Repositories\TaskRepository;
 use Illuminate\Database\Connection;
+use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Symfony\Component\Process\Process;
 
@@ -933,4 +937,208 @@ it('race (h): keeps ControlOutbox dual-namespace writes inside transaction and i
 
     $committed = (int) $observerPdo->query('SELECT count(*) FROM bh_control_outbox')->fetchColumn();
     expect($committed)->toBe(1);
+});
+
+it('race (i): preserves upload ownership across backend session switches and allows parallel uploads for different tasks', function (): void {
+    $sync = app(WorkstationSyncService::class);
+    $queue = app(TaskQueueService::class);
+    $repo = app(TaskRepository::class);
+    $locks = new LocksOptions(uploadLockTtlSeconds: 60);
+
+    $ws = $sync->registerWorkstation('ws-race-i', 'pool-alpha');
+    [$taskA, $taskB] = $this->db->transaction(static fn (): array => [
+        $queue->enqueue(new EnqueueTaskRequest(
+            consumerKey: 'c1',
+            consumerRef: 'race-i-a',
+            idempotencyKey: 'ki-a',
+            operationKind: OperationKind::FetchBinary,
+            targetUrl: 'https://cdn.example.test/ia.pdf',
+            routePoolKey: 'pool-alpha',
+            namespace: 'default',
+        ))->task->id,
+        $queue->enqueue(new EnqueueTaskRequest(
+            consumerKey: 'c1',
+            consumerRef: 'race-i-b',
+            idempotencyKey: 'ki-b',
+            operationKind: OperationKind::FetchBinary,
+            targetUrl: 'https://cdn.example.test/ib.pdf',
+            routePoolKey: 'pool-alpha',
+            namespace: 'default',
+        ))->task->id,
+    ]);
+    $claimA = $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+    expect($claimA?->id)->toBe($taskA);
+
+    // 1. Acquire on session 1, capture backend PID, disconnect to simulate transaction-mode pooler switch.
+    $pdo1 = $this->connectionPdo('race-i-session-1');
+    $pid1 = (int) $pdo1->query('SELECT pg_backend_pid()')->fetchColumn();
+    $conn1 = new PostgresConnection($pdo1, 'browsehub_test', '', ['driver' => 'pgsql', 'database' => 'browsehub_test', 'prefix' => '', 'name' => 'pgsql_s1']);
+    $guard1 = new UploadLockGuard($conn1, $locks);
+
+    $lockClaimA = $guard1->acquire($taskA, $ws['workstation_id'], 'p01', 1);
+    expect($lockClaimA)->not->toBeNull();
+    unset($guard1, $conn1, $pdo1);
+
+    // 2. Competitor on an independent connection MUST get 409 upload_in_progress on task A,
+    //    while task B can be acquired in parallel.
+    $pdoPeer = $this->connectionPdo('race-i-peer');
+    $pidPeer = (int) $pdoPeer->query('SELECT pg_backend_pid()')->fetchColumn();
+    $connPeer = new PostgresConnection($pdoPeer, 'browsehub_test', '', ['driver' => 'pgsql', 'database' => 'browsehub_test', 'prefix' => '', 'name' => 'pgsql_peer']);
+    $guardPeer = new UploadLockGuard($connPeer, $locks);
+
+    expect($pidPeer)->not->toBe($pid1)
+        ->and($guardPeer->acquire($taskA, $ws['workstation_id'], 'p01', 1))->toBeNull();
+
+    $lockClaimB = $guardPeer->acquire($taskB);
+    expect($lockClaimB)->not->toBeNull()
+        ->and($guardPeer->releaseClaim($lockClaimB))->toBeTrue();
+
+    $payload = "%PDF-1.4\nrace-i";
+    $sha256 = hash('sha256', $payload);
+    $this->call('POST', "/api/browsehub/v1/tasks/{$taskA}/upload", [], [], [], [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.$ws['token'],
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'CONTENT_LENGTH' => (string) strlen($payload),
+        'HTTP_X_CONTENT_SHA256' => $sha256,
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
+        'HTTP_X_PROFILE_NAME' => 'p01',
+        'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
+    ], $payload)
+        ->assertStatus(409)
+        ->assertJsonPath('code', BrowseHubErrorCode::UploadInProgress->wireCode());
+
+    // 3. Reconnect as session 2 (different backend PID): renew and release succeed!
+    $pdo2 = $this->connectionPdo('race-i-session-2');
+    $pid2 = (int) $pdo2->query('SELECT pg_backend_pid()')->fetchColumn();
+    $conn2 = new PostgresConnection($pdo2, 'browsehub_test', '', ['driver' => 'pgsql', 'database' => 'browsehub_test', 'prefix' => '', 'name' => 'pgsql_s2']);
+    $guard2 = new UploadLockGuard($conn2, $locks);
+
+    expect($pid2)->not->toBe($pid1)
+        ->and($guard2->renew($lockClaimA, 120))->toBeTrue()
+        ->and($guard2->isOwnedBy($lockClaimA))->toBeTrue()
+        ->and($guard2->releaseClaim($lockClaimA))->toBeTrue();
+
+    expect($this->db->table('bh_task_upload_locks')->count())->toBe(0);
+});
+
+it('race (j): expired upload owner recovers cleanly and late owner cannot unlock, commit, or delete winning artifact', function (): void {
+    $sync = app(WorkstationSyncService::class);
+    $queue = app(TaskQueueService::class);
+    $repo = app(TaskRepository::class);
+    $guard = app(UploadLockGuard::class);
+
+    $ws = $sync->registerWorkstation('ws-race-j', 'pool-alpha');
+    $taskId = $this->db->transaction(static fn (): string => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'c1',
+        consumerRef: 'race-j',
+        idempotencyKey: 'kj',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/j.pdf',
+        routePoolKey: 'pool-alpha',
+        namespace: 'default',
+    ))->task->id);
+    $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+
+    // Owner 1 acquires lock, then crashes / expires.
+    $claim1 = $guard->acquire($taskId, $ws['workstation_id'], 'p01', 1, 5);
+    expect($claim1)->not->toBeNull();
+    $this->db->update(
+        "UPDATE bh_task_upload_locks SET acquired_at = clock_timestamp() - interval '60 seconds', expires_at = clock_timestamp() - interval '10 seconds' WHERE task_id = ?",
+        [$taskId],
+    );
+
+    // Owner 2 takes over atomically.
+    $claim2 = $guard->acquire($taskId, $ws['workstation_id'], 'p01', 1, 60);
+    expect($claim2)->not->toBeNull()
+        ->and($claim2->operationId)->not->toBe($claim1->operationId);
+
+    // Late release from owner 1 MUST NOT remove owner 2's lock.
+    expect($guard->releaseClaim($claim1))->toBeFalse()
+        ->and($guard->isOwnedBy($claim2))->toBeTrue();
+
+    // Late markUploaded from owner 1 MUST return upload_in_progress.
+    $sha = hash('sha256', '%PDF-1.4-j');
+    $staged1 = new StagedArtifact('bh-pg-tests/tmp/op-1/'.$sha, $sha, 10, 'j.pdf', 'application/pdf');
+    Storage::disk('local')->put($staged1->stagingKey, '%PDF-1.4-j');
+    expect($repo->markUploaded($taskId, $ws['workstation_id'], 'p01', 1, $staged1, TransferMode::BrowserDownload->value, false, $claim1->operationId)['outcome'])
+        ->toBe('upload_in_progress');
+
+    // Owner 2 commits cleanly (and releases lock), leaving zero stuck rows.
+    $staged2 = new StagedArtifact('bh-pg-tests/tmp/op-2/'.$sha, $sha, 10, 'j.pdf', 'application/pdf');
+    Storage::disk('local')->put($staged2->stagingKey, '%PDF-1.4-j');
+    $committed = $repo->markUploaded($taskId, $ws['workstation_id'], 'p01', 1, $staged2, TransferMode::BrowserDownload->value, false, $claim2->operationId);
+    expect($committed['outcome'])->toBe('uploaded')
+        ->and($guard->releaseClaim($claim2))->toBeTrue()
+        ->and($this->db->table('bh_task_upload_locks')->count())->toBe(0);
+
+    // Late cleanup from losing owner 1 only deletes its own staging key and keeps owner 2's accepted artifact.
+    app(ArtifactStorage::class)->cleanupStaged($staged1);
+    expect(Storage::disk('local')->exists($staged1->stagingKey))->toBeFalse()
+        ->and(Storage::disk('local')->exists($committed['artifact']->artifactRef))->toBeTrue();
+});
+
+it('race (k): keeps storage I/O outside transactions and leaves zero stuck upload locks across upload and multipart', function (): void {
+    $sync = app(WorkstationSyncService::class);
+    $queue = app(TaskQueueService::class);
+    $repo = app(TaskRepository::class);
+    $ws = $sync->registerWorkstation('ws-race-k', 'pool-alpha');
+
+    $taskId = $this->db->transaction(static fn (): string => $queue->enqueue(new EnqueueTaskRequest(
+        consumerKey: 'c1',
+        consumerRef: 'race-k',
+        idempotencyKey: 'kk',
+        operationKind: OperationKind::FetchBinary,
+        targetUrl: 'https://cdn.example.test/k.pdf',
+        routePoolKey: 'pool-alpha',
+        namespace: 'default',
+    ))->task->id);
+    $repo->claimNext($ws['workstation_id'], 'p01', ['pool-alpha'], [OperationKind::FetchBinary->value], null, 120);
+
+    $realStorage = app(ArtifactStorage::class);
+    $txLevels = [];
+    $this->app->instance(ArtifactStorage::class, new class($realStorage, $this->db, $txLevels) implements ArtifactStorage
+    {
+        /** @param list<int> $txLevels */
+        public function __construct(
+            private ArtifactStorage $inner,
+            private Connection $db,
+            private array &$txLevels,
+        ) {}
+
+        public function stageStream(Task $task, mixed $stream, int $expectedBytes, string $expectedSha256, ?string $filename, ?string $mime): StagedArtifact
+        {
+            $this->txLevels[] = $this->db->transactionLevel();
+
+            return $this->inner->stageStream($task, $stream, $expectedBytes, $expectedSha256, $filename, $mime);
+        }
+
+        public function commitLocked(Task $task, StagedArtifact $staged): StoredArtifact
+        {
+            return $this->inner->commitLocked($task, $staged);
+        }
+
+        public function cleanupStaged(StagedArtifact $staged): void
+        {
+            $this->txLevels[] = $this->db->transactionLevel();
+            $this->inner->cleanupStaged($staged);
+        }
+    });
+
+    $payload = "%PDF-1.4\nrace-k";
+    $this->call('POST', "/api/browsehub/v1/tasks/{$taskId}/upload", [], [], [], [
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_X_BROWSEHUB_PROTOCOL' => '1',
+        'HTTP_AUTHORIZATION' => 'Bearer '.$ws['token'],
+        'CONTENT_TYPE' => 'application/octet-stream',
+        'CONTENT_LENGTH' => (string) strlen($payload),
+        'HTTP_X_CONTENT_SHA256' => hash('sha256', $payload),
+        'HTTP_X_TRANSFER_MODE' => TransferMode::BrowserDownload->value,
+        'HTTP_X_PROFILE_NAME' => 'p01',
+        'HTTP_X_BROWSEHUB_LEASE_ATTEMPT' => '1',
+    ], $payload)->assertStatus(200);
+
+    expect($txLevels)->toBe([0])
+        ->and($this->db->table('bh_task_upload_locks')->count())->toBe(0);
 });

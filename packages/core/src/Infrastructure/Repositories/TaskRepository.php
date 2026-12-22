@@ -291,9 +291,9 @@ final readonly class TaskRepository
     }
 
     /**
-     * Commit a staged artifact atomically under pre-lock I1, I2 fencing, and I3 timeouts.
+     * Commit a staged artifact atomically under pre-lock I1, I2 fencing, upload ownership verification, and I3 timeouts.
      *
-     * @return array{outcome: 'uploaded'|'not_found'|'forbidden'|'lease_superseded', artifact?: StoredArtifact, task?: Task}
+     * @return array{outcome: 'uploaded'|'not_found'|'forbidden'|'lease_superseded'|'upload_in_progress', artifact?: StoredArtifact, task?: Task}
      */
     public function markUploaded(
         string $taskId,
@@ -303,6 +303,7 @@ final readonly class TaskRepository
         StagedArtifact $staged,
         string $transportTier,
         bool $multipart = false,
+        ?string $uploadOperationId = null,
     ): array {
         $snapshot = $this->findById($taskId);
         if (! $snapshot instanceof Task) {
@@ -318,6 +319,7 @@ final readonly class TaskRepository
             $staged,
             $transportTier,
             $multipart,
+            $uploadOperationId,
         ): array {
             // Invariant I1: acquire host-domain locks BEFORE locking bh_tasks.
             $this->observer?->lockBeforeTask($snapshot, $staged);
@@ -334,6 +336,25 @@ final readonly class TaskRepository
             // Staging is outside the transaction. Recheck after the host and task locks.
             if ($this->leaseGate !== null && ! $this->leaseGate->isClaimableLocked($lockedTask)) {
                 return ['outcome' => 'lease_superseded'];
+            }
+
+            // Lock order: host_owner < bh_tasks < bh_task_upload_locks (no FK on bh_task_upload_locks).
+            if ($uploadOperationId !== null && $this->isPgsql()) {
+                $locksTable = $this->table('task_upload_locks');
+                $lockRow = $this->db->selectOne(
+                    "SELECT operation_id, (expires_at > clock_timestamp()) AS live
+                     FROM {$locksTable}
+                     WHERE task_id = ?
+                     FOR UPDATE",
+                    [$taskId],
+                    false,
+                );
+                if (! is_object($lockRow) || ! ((bool) ($lockRow->live ?? false))) {
+                    return ['outcome' => 'lease_superseded'];
+                }
+                if (($lockRow->operation_id ?? null) !== $uploadOperationId) {
+                    return ['outcome' => 'upload_in_progress'];
+                }
             }
 
             $stored = $this->storage?->commitLocked($lockedTask, $staged) ?? new StoredArtifact(
@@ -853,7 +874,8 @@ final readonly class TaskRepository
     }
 
     /**
-     * Update `multipart_upload` session JSON strictly when leased to the active attempt (fencing I2).
+     * Update `multipart_upload` session JSON strictly when leased to the active attempt (fencing I2)
+     * and, when `$uploadOperationId` is provided on PostgreSQL, still owned by that live upload lock.
      *
      * @param  array<string, mixed>  $session
      */
@@ -863,10 +885,19 @@ final readonly class TaskRepository
         string $profileName,
         int $leaseAttempt,
         array $session,
+        ?string $uploadOperationId = null,
     ): bool {
         $tasksTable = $this->table('tasks');
         $encoded = json_encode($session, JSON_THROW_ON_ERROR);
         $liveLease = self::LIVE_LEASE_SQL;
+        $bindings = [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName, $this->tasksOptions->leaseGraceSeconds];
+        $lockClause = '';
+
+        if ($uploadOperationId !== null && $this->isPgsql()) {
+            $locksTable = $this->table('task_upload_locks');
+            $lockClause = " AND EXISTS (SELECT 1 FROM {$locksTable} l WHERE l.task_id = {$tasksTable}.id AND l.operation_id = ? AND l.expires_at > clock_timestamp())";
+            $bindings[] = $uploadOperationId;
+        }
 
         return $this->db->update(
             "UPDATE {$tasksTable}
@@ -877,9 +908,37 @@ final readonly class TaskRepository
                AND attempts = ?
                AND assigned_workstation_id = ?
                AND assigned_profile_name = ?
-               AND {$liveLease}",
-            [$encoded, $taskId, $leaseAttempt, $workstationId, $profileName, $this->tasksOptions->leaseGraceSeconds],
+               AND {$liveLease}{$lockClause}",
+            $bindings,
         ) === 1;
+    }
+
+    /**
+     * Check whether a different live upload operation currently owns `$taskId` on PostgreSQL.
+     */
+    public function isUploadLockHeldByOther(string $taskId, string $uploadOperationId): bool
+    {
+        if (! $this->isPgsql()) {
+            return false;
+        }
+
+        $locksTable = $this->table('task_upload_locks');
+        $row = $this->db->selectOne(
+            "SELECT operation_id
+             FROM {$locksTable}
+             WHERE task_id = ?
+               AND operation_id <> ?
+               AND expires_at > clock_timestamp()",
+            [$taskId, $uploadOperationId],
+            false,
+        );
+
+        return is_object($row);
+    }
+
+    private function isPgsql(): bool
+    {
+        return $this->db instanceof Connection && $this->db->getDriverName() === 'pgsql';
     }
 
     /** @return 'not_found'|'forbidden'|'lease_superseded'|null */

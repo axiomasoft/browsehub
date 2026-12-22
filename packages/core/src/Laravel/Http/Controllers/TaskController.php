@@ -165,6 +165,10 @@ final readonly class TaskController
 
         $result = $this->tasks->renewLease($canonicalTaskId, $workstation->id, $profileName, $leaseAttempt, $leaseSeconds, $bytesTransferred);
 
+        if ($result['outcome'] === 'renewed') {
+            $this->uploadLock->renewForLease($canonicalTaskId, $workstation->id, $profileName, $leaseAttempt);
+        }
+
         return match ($result['outcome']) {
             'not_found' => $this->jsonError('Task not found.', 404),
             'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
@@ -289,7 +293,8 @@ final readonly class TaskController
         }
 
         $canonicalTaskId = strtolower(trim($task));
-        if (! $this->uploadLock->tryAcquire($canonicalTaskId)) {
+        $uploadClaim = $this->uploadLock->acquire($canonicalTaskId, $workstation->id, $rawProfile, $leaseAttempt);
+        if ($uploadClaim === null) {
             return $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode());
         }
 
@@ -352,6 +357,7 @@ final readonly class TaskController
                 staged: $staged,
                 transportTier: $transferMode,
                 multipart: false,
+                uploadOperationId: $uploadClaim->operationId,
             );
 
             if ($persisted['outcome'] !== 'uploaded' || ! isset($persisted['artifact'])) {
@@ -379,7 +385,7 @@ final readonly class TaskController
                     // Best-effort cleanup of uncommitted staging artifact.
                 }
             }
-            $this->uploadLock->release($canonicalTaskId);
+            $this->uploadLock->releaseClaim($uploadClaim);
         }
     }
 
@@ -427,7 +433,8 @@ final readonly class TaskController
         }
 
         $canonicalTaskId = strtolower(trim($task));
-        if (! $this->uploadLock->tryAcquire($canonicalTaskId)) {
+        $uploadClaim = $this->uploadLock->acquire($canonicalTaskId, $workstation->id, $profileName, $leaseAttempt);
+        if ($uploadClaim === null) {
             return $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode());
         }
 
@@ -444,12 +451,14 @@ final readonly class TaskController
                 filename: $this->sanitizeFilename(is_string($data['filename'] ?? null) ? $data['filename'] : ''),
                 contentType: is_string($data['content_type'] ?? null) ? $data['content_type'] : '',
                 globalMaxBytes: $this->tasksOptions->defaultMaxBytes,
+                uploadOperationId: $uploadClaim->operationId,
             );
 
             return match ($result['outcome']) {
                 'not_found' => $this->jsonError('Task not found.', 404),
                 'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
                 'lease_superseded' => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
+                'upload_in_progress' => $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode()),
                 'conflict' => $this->jsonError('Multipart session parameters changed.', 409, BrowseHubErrorCode::MultipartConflict->wireCode()),
                 'payload_too_large' => $this->jsonError('Payload exceeds max_bytes ceiling.', 413, BrowseHubErrorCode::PayloadTooLarge->wireCode()),
                 'ok' => response()->json([
@@ -458,7 +467,7 @@ final readonly class TaskController
                 ], 200, self::NO_STORE),
             };
         } finally {
-            $this->uploadLock->release($canonicalTaskId);
+            $this->uploadLock->releaseClaim($uploadClaim);
         }
     }
 
@@ -485,13 +494,14 @@ final readonly class TaskController
             return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
         }
 
-        $canonicalTaskId = strtolower(trim($task));
-        if (! $this->uploadLock->tryAcquire($canonicalTaskId)) {
-            return $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode());
-        }
-
         $sessionId = is_string($data['session_id'] ?? null) ? $data['session_id'] : '';
         $profileName = is_string($data['profile_name'] ?? null) ? $data['profile_name'] : '';
+
+        $canonicalTaskId = strtolower(trim($task));
+        $uploadClaim = $this->uploadLock->acquire($canonicalTaskId, $workstation->id, $profileName, $leaseAttempt);
+        if ($uploadClaim === null) {
+            return $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode());
+        }
 
         try {
             $result = $this->multipart->complete(
@@ -501,6 +511,7 @@ final readonly class TaskController
                 profileName: $profileName,
                 leaseAttempt: $leaseAttempt,
                 globalMaxBytes: $this->tasksOptions->defaultMaxBytes,
+                uploadOperationId: $uploadClaim->operationId,
             );
 
             return match ($result['outcome']) {
@@ -508,6 +519,7 @@ final readonly class TaskController
                 'multipart_not_found' => $this->jsonError('Multipart session not found.', 404, BrowseHubErrorCode::MultipartNotFound->wireCode()),
                 'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
                 'lease_superseded' => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
+                'upload_in_progress' => $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode()),
                 'payload_too_large' => $this->jsonError('Payload exceeds max_bytes ceiling.', 413, BrowseHubErrorCode::PayloadTooLarge->wireCode()),
                 'multipart_incomplete' => $this->jsonError($result['error'] ?? 'Multipart upload is incomplete.', 422, BrowseHubErrorCode::MultipartIncomplete->wireCode()),
                 'validation_failed' => $this->jsonError(
@@ -518,7 +530,7 @@ final readonly class TaskController
                 'cached', 'uploaded' => response()->json($result['receipt'] ?? [], 200, self::NO_STORE),
             };
         } finally {
-            $this->uploadLock->release($canonicalTaskId);
+            $this->uploadLock->releaseClaim($uploadClaim);
         }
     }
 
@@ -561,6 +573,7 @@ final readonly class TaskController
         return match ($outcome) {
             'not_found' => $this->jsonError('Task not found.', 404),
             'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
+            'upload_in_progress' => $this->jsonError('Another upload is already in progress for this task.', 409, BrowseHubErrorCode::UploadInProgress->wireCode()),
             default => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
         };
     }

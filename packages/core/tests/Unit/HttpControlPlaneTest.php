@@ -165,7 +165,7 @@ it('routes workAvailable across assigned route_pool_key and route_ref bindings',
     expect($capturedOutbox)->toHaveCount(1);
 });
 
-it('enforces UploadLockGuard advisory locking on pgsql connections and no-op otherwise', function (): void {
+it('enforces UploadLockGuard table-backed locking on pgsql connections and no-op otherwise', function (): void {
     $nonPg = Mockery::mock(ConnectionInterface::class);
     $guardNonPg = new UploadLockGuard($nonPg, new LocksOptions(uploadPrefix: 'browsehub.test:'));
     expect($guardNonPg->tryAcquire('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'))->toBeTrue();
@@ -173,16 +173,13 @@ it('enforces UploadLockGuard advisory locking on pgsql connections and no-op oth
 
     $pgConn = Mockery::mock(Connection::class);
     $pgConn->shouldReceive('getDriverName')->andReturn('pgsql');
+    $pgConn->shouldReceive('getTablePrefix')->andReturn('');
     $pgConn->shouldReceive('selectOne')
-        ->with('SELECT pg_try_advisory_lock(hashtextextended(?, 0)) AS acquired', ['browsehub.test:task-1'], false)
+        ->with(Mockery::on(static fn (string $sql): bool => str_contains($sql, 'bh_task_upload_locks') && str_contains($sql, 'ON CONFLICT (task_id)')), Mockery::type('array'), false)
         ->once()
-        ->andReturn((object) ['acquired' => false]);
-    $pgConn->shouldReceive('select')
-        ->with('SELECT pg_advisory_unlock(hashtextextended(?, 0))', ['browsehub.test:task-1'], false)
-        ->once()
-        ->andReturn([]);
+        ->andReturn(null);
 
-    $guardPg = new UploadLockGuard($pgConn, new LocksOptions(uploadPrefix: 'browsehub.test:'));
+    $guardPg = new UploadLockGuard($pgConn, new LocksOptions(uploadPrefix: 'browsehub.test:', uploadLockTtlSeconds: 90));
     expect($guardPg->tryAcquire('task-1'))->toBeFalse();
     $guardPg->release('task-1');
 });

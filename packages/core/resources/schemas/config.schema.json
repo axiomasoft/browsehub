@@ -72,6 +72,10 @@
                             "type": "string",
                             "default": "10s"
                         },
+                        "upload_lock_ttl_seconds": {
+                            "type": "integer",
+                            "default": 120
+                        },
                         "upload_prefix": {
                             "type": "string",
                             "default": "browsehub.task_upload:"

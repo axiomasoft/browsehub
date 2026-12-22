@@ -29,7 +29,7 @@ uses(PgTestCase::class)->group('pg');
 
 it('keeps migration anchor guards idempotent when re-executed on already migrated tables', function (): void {
     $migrationFiles = glob(dirname(__DIR__, 2).'/database/migrations/*.php');
-    expect($migrationFiles)->toBeArray()->and(count($migrationFiles))->toBe(3);
+    expect($migrationFiles)->toBeArray()->and(count($migrationFiles))->toBe(4);
 
     sort($migrationFiles);
     foreach ($migrationFiles as $file) {
@@ -40,6 +40,7 @@ it('keeps migration anchor guards idempotent when re-executed on already migrate
     expect($this->db->getSchemaBuilder()->hasTable('bh_workstations'))->toBeTrue()
         ->and($this->db->getSchemaBuilder()->hasTable('bh_profile_bindings'))->toBeTrue()
         ->and($this->db->getSchemaBuilder()->hasTable('bh_tasks'))->toBeTrue()
+        ->and($this->db->getSchemaBuilder()->hasTable('bh_task_upload_locks'))->toBeTrue()
         ->and($this->db->getSchemaBuilder()->hasTable('bh_control_outbox'))->toBeTrue();
 });
 

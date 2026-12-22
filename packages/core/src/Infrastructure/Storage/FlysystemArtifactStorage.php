@@ -14,6 +14,7 @@ use BrowseHub\Infrastructure\Challenges\ChallengeProfileValidator;
 use BrowseHub\Infrastructure\Eloquent\Task;
 use finfo;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Override;
 use Packman\Attributes\Api;
@@ -98,7 +99,7 @@ final readonly class FlysystemArtifactStorage implements ArtifactStorage
                 throw new RuntimeException('Failed rewinding temporary spool.');
             }
 
-            $stagingKey = sprintf('%s/staging/%s/%s', $this->options->prefix, $task->id, $actualSha256);
+            $stagingKey = sprintf('%s/staging/%s/%s/%s', $this->options->prefix, $task->id, (string) Str::uuid(), $actualSha256);
             $disk = $this->filesystems->disk($this->options->disk);
             if (! $disk->writeStream($stagingKey, $spool)) {
                 throw new RuntimeException('Failed writing staged artifact to Flysystem.');
