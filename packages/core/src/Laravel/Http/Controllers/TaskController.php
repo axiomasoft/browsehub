@@ -152,7 +152,7 @@ final readonly class TaskController
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, $validated['lease_attempt'] ?? null);
         if ($leaseAttempt === null) {
-            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, 'invalid_lease_attempt');
+            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
         }
 
         $canonicalTaskId = strtolower(trim($task));
@@ -197,7 +197,7 @@ final readonly class TaskController
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, $validated['lease_attempt'] ?? null);
         if ($leaseAttempt === null) {
-            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, 'invalid_lease_attempt');
+            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
         }
 
         $canonicalTaskId = strtolower(trim($task));
@@ -241,36 +241,36 @@ final readonly class TaskController
 
         $contentType = strtolower(trim($request->header('Content-Type', '')));
         if (! str_starts_with($contentType, 'application/octet-stream')) {
-            return $this->jsonError('Content-Type must be application/octet-stream.', 422, 'invalid_content_type');
+            return $this->jsonError('Content-Type must be application/octet-stream.', 422, BrowseHubErrorCode::InvalidContentType->wireCode());
         }
 
         $headerSha256 = $request->header('X-Content-SHA256', '');
         if (preg_match('/^[0-9a-f]{64}$/D', $headerSha256) !== 1) {
-            return $this->jsonError('Valid lowercase X-Content-SHA256 header is required.', 422, 'invalid_sha256_header');
+            return $this->jsonError('Valid lowercase X-Content-SHA256 header is required.', 422, BrowseHubErrorCode::InvalidSha256Header->wireCode());
         }
 
         $transferMode = $request->header('X-Transfer-Mode', '');
         if (TransferMode::tryFrom($transferMode) === null) {
-            return $this->jsonError('Invalid X-Transfer-Mode header.', 422, 'invalid_transfer_mode');
+            return $this->jsonError('Invalid X-Transfer-Mode header.', 422, BrowseHubErrorCode::InvalidTransferMode->wireCode());
         }
 
         $rawProfile = $request->header('X-Profile-Name');
         if (! is_string($rawProfile) || preg_match('/^[a-z0-9-]{1,48}$/', $rawProfile) !== 1) {
-            return $this->jsonError('Valid X-Profile-Name header is required.', 422, 'invalid_profile_name');
+            return $this->jsonError('Valid X-Profile-Name header is required.', 422, BrowseHubErrorCode::InvalidProfileName->wireCode());
         }
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, null);
         if ($leaseAttempt === null) {
-            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, 'invalid_lease_attempt');
+            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
         }
 
         $contentLengthHeader = $request->header('Content-Length');
         if (! is_string($contentLengthHeader) || trim($contentLengthHeader) === '') {
-            return $this->jsonError('Content-Length header is required.', 411, 'length_required');
+            return $this->jsonError('Content-Length header is required.', 411, BrowseHubErrorCode::LengthRequired->wireCode());
         }
         $trimmedLength = trim($contentLengthHeader);
         if (! ctype_digit($trimmedLength)) {
-            return $this->jsonError('Invalid Content-Length header.', 422, 'invalid_content_length');
+            return $this->jsonError('Invalid Content-Length header.', 422, BrowseHubErrorCode::InvalidContentLength->wireCode());
         }
         $declaredLength = (int) $trimmedLength;
         if ($declaredLength < 1) {
@@ -282,7 +282,7 @@ final readonly class TaskController
         if (is_string($rawFilenameB64) && $rawFilenameB64 !== '') {
             $decoded = base64_decode($rawFilenameB64, true);
             if ($decoded === false) {
-                return $this->jsonError('Invalid X-Filename-Base64 header.', 422, 'invalid_filename_header');
+                return $this->jsonError('Invalid X-Filename-Base64 header.', 422, BrowseHubErrorCode::InvalidFilenameHeader->wireCode());
             }
             $decodedFilename = $this->sanitizeFilename($decoded);
         }
@@ -310,7 +310,7 @@ final readonly class TaskController
 
             $inputStream = $request->getContent(asResource: true);
             if (! is_resource($inputStream)) {
-                return $this->jsonError('Request input stream unavailable.', 422, 'stream_unavailable');
+                return $this->jsonError('Request input stream unavailable.', 422, BrowseHubErrorCode::StreamUnavailable->wireCode());
             }
 
             $httpMime = $request->header('X-Http-Content-Type', '');
@@ -325,13 +325,14 @@ final readonly class TaskController
                 );
             } catch (InvalidArgumentException $exception) {
                 $code = $exception->getMessage();
+                $standard = BrowseHubErrorCode::fromWireCode($code);
 
-                return match ($code) {
-                    'payload_too_large' => $this->jsonError('Payload exceeds max_bytes ceiling.', 413, BrowseHubErrorCode::PayloadTooLarge->wireCode()),
-                    'sha256_mismatch' => $this->jsonError('Payload SHA-256 mismatch.', 422, BrowseHubErrorCode::Sha256Mismatch->wireCode()),
-                    'upstream_empty_body' => $this->jsonError('Empty upload payload.', 422, BrowseHubErrorCode::UpstreamEmptyBody->wireCode()),
-                    'challenge_blocked' => $this->jsonError('Target blocked by challenge gate.', 422, BrowseHubErrorCode::ChallengeBlocked->wireCode()),
-                    'upstream_error_page' => $this->jsonError('Upstream error page rejected.', 422, BrowseHubErrorCode::UpstreamErrorPage->wireCode()),
+                return match ($standard) {
+                    BrowseHubErrorCode::PayloadTooLarge => $this->jsonError('Payload exceeds max_bytes ceiling.', $standard->defaultStatus(), $standard->wireCode()),
+                    BrowseHubErrorCode::Sha256Mismatch => $this->jsonError('Payload SHA-256 mismatch.', $standard->defaultStatus(), $standard->wireCode()),
+                    BrowseHubErrorCode::UpstreamEmptyBody => $this->jsonError('Empty upload payload.', $standard->defaultStatus(), $standard->wireCode()),
+                    BrowseHubErrorCode::ChallengeBlocked => $this->jsonError('Target blocked by challenge gate.', $standard->defaultStatus(), $standard->wireCode()),
+                    BrowseHubErrorCode::UpstreamErrorPage => $this->jsonError('Upstream error page rejected.', $standard->defaultStatus(), $standard->wireCode()),
                     default => $this->jsonError(
                         'Challenge or unexpected HTML payload rejected.',
                         422,
@@ -393,7 +394,7 @@ final readonly class TaskController
         }
 
         if (! $this->multipart->isEnabled()) {
-            return $this->jsonError('Direct multipart uploads are disabled.', 404, 'multipart_disabled');
+            return $this->jsonError('Direct multipart uploads are disabled.', 404, BrowseHubErrorCode::MultipartDisabled->wireCode());
         }
 
         /** @var array<string, mixed> $data */
@@ -411,7 +412,7 @@ final readonly class TaskController
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, $data['lease_attempt'] ?? null);
         if ($leaseAttempt === null) {
-            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, 'invalid_lease_attempt');
+            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
         }
 
         $bytes = is_int($data['size_bytes'] ?? null) ? $data['size_bytes'] : 0;
@@ -421,7 +422,7 @@ final readonly class TaskController
         /** @var list<string> $checksums */
         $checksums = $data['part_sha256'];
         if (count($checksums) !== $this->multipart->partCount($bytes)) {
-            return $this->jsonError('Unexpected multipart part count.', 422, 'invalid_part_count');
+            return $this->jsonError('Unexpected multipart part count.', 422, BrowseHubErrorCode::InvalidPartCount->wireCode());
         }
 
         $canonicalTaskId = strtolower(trim($task));
@@ -448,7 +449,7 @@ final readonly class TaskController
                 'not_found' => $this->jsonError('Task not found.', 404),
                 'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
                 'lease_superseded' => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
-                'conflict' => $this->jsonError('Multipart session parameters changed.', 409, 'multipart_conflict'),
+                'conflict' => $this->jsonError('Multipart session parameters changed.', 409, BrowseHubErrorCode::MultipartConflict->wireCode()),
                 'payload_too_large' => $this->jsonError('Payload exceeds max_bytes ceiling.', 413, BrowseHubErrorCode::PayloadTooLarge->wireCode()),
                 'ok' => response()->json([
                     'session_id' => $result['session_id'] ?? null,
@@ -480,7 +481,7 @@ final readonly class TaskController
 
         $leaseAttempt = $this->resolveLeaseAttempt($request, $data['lease_attempt'] ?? null);
         if ($leaseAttempt === null) {
-            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, 'invalid_lease_attempt');
+            return $this->jsonError('Valid positive X-BrowseHub-Lease-Attempt header is required.', 422, BrowseHubErrorCode::InvalidLeaseAttempt->wireCode());
         }
 
         $canonicalTaskId = strtolower(trim($task));
@@ -503,11 +504,11 @@ final readonly class TaskController
 
             return match ($result['outcome']) {
                 'not_found' => $this->jsonError('Task not found.', 404),
-                'multipart_not_found' => $this->jsonError('Multipart session not found.', 404, 'multipart_not_found'),
+                'multipart_not_found' => $this->jsonError('Multipart session not found.', 404, BrowseHubErrorCode::MultipartNotFound->wireCode()),
                 'forbidden' => $this->jsonError('Task belongs to another workstation or profile.', 403),
                 'lease_superseded' => $this->jsonError('Task lease superseded or inactive.', 409, BrowseHubErrorCode::LeaseSuperseded->wireCode()),
                 'payload_too_large' => $this->jsonError('Payload exceeds max_bytes ceiling.', 413, BrowseHubErrorCode::PayloadTooLarge->wireCode()),
-                'multipart_incomplete' => $this->jsonError($result['error'] ?? 'Multipart upload is incomplete.', 422, 'multipart_incomplete'),
+                'multipart_incomplete' => $this->jsonError($result['error'] ?? 'Multipart upload is incomplete.', 422, BrowseHubErrorCode::MultipartIncomplete->wireCode()),
                 'validation_failed' => $this->jsonError(
                     $result['validation']->detail ?? 'Payload validation failed.',
                     422,

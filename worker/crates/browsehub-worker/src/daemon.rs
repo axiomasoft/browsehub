@@ -26,7 +26,7 @@ use browsehub_core::session_broker::{
     self, BrokerDownloadOutcome, BrokerDownloadRequest, SessionBrokerMode, SessionStore,
 };
 use browsehub_core::state_db;
-use browsehub_core::upload_failure::UploadFailure;
+use browsehub_core::upload_failure::{ApiErrorResponse, UploadFailure};
 use rand::TryRng as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -367,21 +367,16 @@ fn parse_retry_after(res: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
 
-async fn read_safe_error_hint(res: reqwest::Response) -> String {
+async fn read_safe_api_error(res: reqwest::Response) -> ApiErrorResponse {
+    let status = res.status().as_u16();
     let Ok(bytes) = res.bytes().await else {
-        return String::new();
+        return ApiErrorResponse::synthetic(Some(status), None, "");
     };
-    let slice = &bytes[..bytes.len().min(512)];
-    let text = String::from_utf8_lossy(slice);
-    if let Ok(val) = serde_json::from_str::<Value>(&text)
-        && let Some(msg) = val["message"]
-            .as_str()
-            .or_else(|| val["error"].as_str())
-            .or_else(|| val["code"].as_str())
-    {
-        return sanitize_fail_detail(msg);
-    }
-    sanitize_fail_detail(&text)
+    ApiErrorResponse::from_http_parts(status, &bytes)
+}
+
+async fn read_safe_error_hint(res: reqwest::Response) -> String {
+    read_safe_api_error(res).await.display_hint()
 }
 
 fn acquire_sync_lock(lock_path: &Path) -> Result<File> {
@@ -1124,8 +1119,9 @@ async fn stream_upload_task_artifact(
                 .await
                 .unwrap_or_else(|_| json!({"ok": true}))),
             Ok(response) => {
-                let status = response.status().as_u16();
-                Err((Some(status), read_safe_error_hint(response).await))
+                let api_err = read_safe_api_error(response).await;
+                let code_or_hint = api_err.code.unwrap_or(api_err.detail);
+                Err((api_err.status, code_or_hint))
             }
             Err(error) => Err((None, sanitize_fail_detail(&error.to_string()))),
         }

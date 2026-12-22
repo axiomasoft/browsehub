@@ -5524,6 +5524,26 @@
                     "return": "array",
                     "doc": []
                 },
+                "fromWireCode": {
+                    "visibility": "public",
+                    "static": true,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [
+                        {
+                            "name": "wireCode",
+                            "type": "string",
+                            "by_reference": false,
+                            "variadic": false,
+                            "optional": false,
+                            "default": null,
+                            "flags": 0
+                        }
+                    ],
+                    "return": "?self",
+                    "doc": []
+                },
                 "isRetryable": {
                     "visibility": "public",
                     "static": false,
@@ -5616,6 +5636,62 @@
                 {
                     "name": "SecretMissing",
                     "value": "'browsehub.secret_missing'"
+                },
+                {
+                    "name": "InvalidLeaseAttempt",
+                    "value": "'browsehub.invalid_lease_attempt'"
+                },
+                {
+                    "name": "InvalidContentType",
+                    "value": "'browsehub.invalid_content_type'"
+                },
+                {
+                    "name": "InvalidSha256Header",
+                    "value": "'browsehub.invalid_sha256_header'"
+                },
+                {
+                    "name": "InvalidTransferMode",
+                    "value": "'browsehub.invalid_transfer_mode'"
+                },
+                {
+                    "name": "InvalidProfileName",
+                    "value": "'browsehub.invalid_profile_name'"
+                },
+                {
+                    "name": "LengthRequired",
+                    "value": "'browsehub.length_required'"
+                },
+                {
+                    "name": "InvalidContentLength",
+                    "value": "'browsehub.invalid_content_length'"
+                },
+                {
+                    "name": "InvalidFilenameHeader",
+                    "value": "'browsehub.invalid_filename_header'"
+                },
+                {
+                    "name": "StreamUnavailable",
+                    "value": "'browsehub.stream_unavailable'"
+                },
+                {
+                    "name": "MultipartDisabled",
+                    "value": "'browsehub.multipart_disabled'"
+                },
+                {
+                    "name": "InvalidPartCount",
+                    "value": "'browsehub.invalid_part_count'"
+                },
+                {
+                    "name": "MultipartConflict",
+                    "value": "'browsehub.multipart_conflict'"
+                },
+                {
+                    "name": "MultipartNotFound",
+                    "value": "'browsehub.multipart_not_found'"
+                },
+                {
+                    "name": "MultipartIncomplete",
+                    "value": "'browsehub.multipart_incomplete'"
                 }
             ]
         },

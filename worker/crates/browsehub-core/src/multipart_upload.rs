@@ -1,4 +1,5 @@
 use crate::protocol::{HEADER_PROTOCOL, PROTOCOL_VERSION, user_agent};
+use crate::upload_failure::{ApiErrorResponse, MAX_ERROR_BODY_BYTES};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -104,13 +105,13 @@ impl Upload<'_> {
         .await?;
 
         if status == StatusCode::NOT_FOUND {
-            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-            if body["code"] == "multipart_disabled" {
+            let api_err = ApiErrorResponse::from_http_parts(status.as_u16(), &body);
+            if api_err.code.as_deref() == Some("multipart_disabled") {
                 return Ok(None);
             }
-            return Err((Some(404), "multipart_start_not_found".to_string()));
+            return Err(api_error_tuple(api_err, "multipart_start_not_found"));
         }
-        successful(status, "multipart_start_failed")?;
+        successful(status, &body, "multipart_start_failed")?;
         let session: Session =
             serde_json::from_slice(&body).map_err(|_| error("multipart_invalid_session"))?;
         if session.parts.len() != checksums.len()
@@ -136,19 +137,7 @@ impl Upload<'_> {
             }),
         )
         .await?;
-        if status == StatusCode::UNPROCESSABLE_ENTITY {
-            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-            let code = match body["code"].as_str() {
-                Some("challenge_blocked") => "challenge_blocked",
-                Some("upstream_error_page") => "upstream_error_page",
-                Some("upstream_empty_body") => "upstream_empty_body",
-                Some("challenge_or_html_payload") => "challenge_or_html_payload",
-                Some("sha256_mismatch") => "sha256_mismatch",
-                _ => "multipart_complete_failed",
-            };
-            return Err((Some(422), code.to_string()));
-        }
-        successful(status, "multipart_complete_failed")?;
+        successful(status, &body, "multipart_complete_failed")?;
         let receipt: Value =
             serde_json::from_slice(&body).map_err(|_| error("multipart_invalid_receipt"))?;
         if receipt["size_bytes"].as_u64() != Some(self.bytes)
@@ -261,27 +250,35 @@ async fn post(
         async move {
             let response = request.send().await?;
             let status = response.status();
-            let body = if status.is_success()
-                || matches!(
-                    status,
-                    StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
-                ) {
-                response.bytes().await?
-            } else {
-                Bytes::new()
-            };
+            let mut body = response.bytes().await?;
+            if !status.is_success() && body.len() > MAX_ERROR_BODY_BYTES {
+                body.truncate(MAX_ERROR_BODY_BYTES);
+            }
             Ok((status, body))
         }
     })
     .await
 }
 
-fn successful(status: StatusCode, reason: &str) -> Result<(), UploadError> {
+fn api_error_tuple(api_err: ApiErrorResponse, fallback: &str) -> UploadError {
+    if let Some(code) = api_err.code {
+        return (api_err.status, code);
+    }
+    let hint = if api_err.detail.is_empty() {
+        fallback.to_string()
+    } else {
+        api_err.detail
+    };
+    (api_err.status, hint)
+}
+
+fn successful(status: StatusCode, body: &[u8], reason: &str) -> Result<(), UploadError> {
     if status.is_success() {
         return Ok(());
     }
 
-    Err((Some(status.as_u16()), reason.to_string()))
+    let api_err = ApiErrorResponse::from_http_parts(status.as_u16(), body);
+    Err(api_error_tuple(api_err, reason))
 }
 
 async fn retry<T, F>(request: impl Fn() -> F) -> Result<(StatusCode, T), UploadError>
@@ -427,5 +424,83 @@ mod tests {
             .unwrap();
         assert!(upload.send(&client).await.unwrap().is_some());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preserves_structured_error_codes_for_all_409_and_422_conflicts_without_fallback() {
+        let payload = b"fixture-document";
+        let sha = hex::encode(Sha256::digest(payload));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), payload).unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        for (status_line, code, expected_status) in [
+            ("409 Conflict", "lease_superseded", 409u16),
+            ("409 Conflict", "upload_in_progress", 409u16),
+            ("409 Conflict", "multipart_conflict", 409u16),
+            ("422 Unprocessable Entity", "invalid_lease_attempt", 422u16),
+            ("404 Not Found", "multipart_not_found", 404u16),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let endpoint = format!(
+                "{base}/api/browsehub/v1/tasks/5e6837f1-dc90-48fa-bdfe-54de638e5c4c/multipart"
+            );
+            let response_body = json!({"error": "Localized error text", "code": code}).to_string();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let mut content_length = 0usize;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = val.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; content_length];
+                socket.read_exact(&mut buf).await.unwrap();
+                socket
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                            response_body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+
+            let upload = Upload {
+                endpoint: &endpoint,
+                authorization: "Bearer fixture",
+                path: file.path(),
+                profile: "test-profile",
+                lease_attempt: 7,
+                bytes: payload.len() as u64,
+                part_size_bytes: PART_BYTES as u64,
+                max_bytes: MAX_BYTES,
+                sha256: &sha,
+                mode: "browser_fetch",
+                filename: None,
+                content_type: None,
+            };
+            let err = upload.send(&client).await.unwrap_err();
+            assert_eq!(err, (Some(expected_status), code.to_string()));
+            server.await.unwrap();
+        }
     }
 }
