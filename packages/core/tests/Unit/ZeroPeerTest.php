@@ -209,7 +209,7 @@ it('reports non-fatal doctor findings for missing provider bridge, mismatched pa
         ->and($codes)->toContain('browsehub.centrifugo_partitions_match')
         ->and($codes)->toContain('browsehub.proxy_provider_bound');
 
-    $partitionFinding = array_values(array_filter($findings, static fn (DoctorFinding $f): bool => $f->code === 'browsehub.centrifugo_partitions_match'))[0];
+    $partitionFinding = array_first(array_filter($findings, static fn (DoctorFinding $f): bool => $f->code === 'browsehub.centrifugo_partitions_match'));
     expect($partitionFinding->severity)->toBe(Severity::Error);
 });
 

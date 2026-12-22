@@ -32,6 +32,7 @@ use Packman\Attributes\Api;
 #[Api(since: '1.0')]
 final class ProfileBindingsRelationManager extends RelationManager
 {
+    #[Override]
     protected static string $relationship = 'bindings';
 
     /** @var array<string, string>|null */

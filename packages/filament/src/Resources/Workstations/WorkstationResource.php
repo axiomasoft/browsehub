@@ -29,8 +29,10 @@ use UnitEnum;
 #[Api(since: '1.0')]
 final class WorkstationResource extends Resource
 {
+    #[Override]
     protected static ?string $model = Workstation::class;
 
+    #[Override]
     protected static string|BackedEnum|null $navigationIcon = Heroicon::OutlinedComputerDesktop;
 
     #[Override]

@@ -56,11 +56,14 @@ final class Task extends Model
 {
     use HasUuids;
 
+    #[Override]
     public $incrementing = false;
 
+    #[Override]
     protected $keyType = 'string';
 
     /** @var list<string> */
+    #[Override]
     protected $fillable = [
         'id',
         'consumer_key',

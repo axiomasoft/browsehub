@@ -27,6 +27,7 @@ use Packman\Attributes\Api;
 #[Api(since: '1.0')]
 final class ViewWorkstation extends ViewRecord
 {
+    #[Override]
     protected static string $resource = WorkstationResource::class;
 
     #[Override]

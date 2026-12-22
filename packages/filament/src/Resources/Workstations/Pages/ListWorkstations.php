@@ -25,6 +25,7 @@ use Packman\Attributes\Api;
 #[Api(since: '1.0')]
 final class ListWorkstations extends ListRecords
 {
+    #[Override]
     protected static string $resource = WorkstationResource::class;
 
     #[Override]
